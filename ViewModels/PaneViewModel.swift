@@ -21,7 +21,7 @@ final class PaneViewModel: ObservableObject, Identifiable {
     /// mode.
     @Published private(set) var recentsMode = false
     @Published var selection = Set<FileItem.ID>()
-    @Published var showHidden = false { didSet { isSearching ? performSearch() : reload() } }
+    @Published var showHidden = false { didSet { isShowingSearchResults ? performSearch() : reload() } }
     @Published var sortOrder: [KeyPathComparator<FileItem>] = [KeyPathComparator(\.name, order: .forward)] {
         didSet {
             applySort()
@@ -91,6 +91,8 @@ final class PaneViewModel: ObservableObject, Identifiable {
     private var watcher: DirectoryWatcher?
     private var watcherDebounceTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
+    /// The search whose complete results are on screen (folder, query, options).
+    private var shownSearch: String?
     private var searchDebounceTask: Task<Void, Never>?
 
     var canGoBack: Bool { !backStack.isEmpty }
@@ -251,7 +253,10 @@ final class PaneViewModel: ObservableObject, Identifiable {
         // list would first render in the old order and then immediately
         // rearrange.
         applyStoredSort(for: url)
+        abandonLoading()
         reload()
+        // Still being read: the previous folder's files must not stand under the new path.
+        if isLoading { showNothingYet() }
         startWatching()
         RecentFolders.shared.record(url)   // Go to Folder's recent list
     }
@@ -304,47 +309,114 @@ final class PaneViewModel: ObservableObject, Identifiable {
         selection.removeAll()
         resetSearchState()
         watcher = nil // recents aren't tied to a directory — nothing to watch
+        abandonLoading()
         reload()
+        if isLoading { showNothingYet() }
     }
 
-    /// Recent files (from the shared RecentsStore), most recent first — without
-    /// applySort, to keep that order; vanished ones are dropped.
-    private func reloadRecents() {
-        let files = RecentsStore.shared.items.filter { FileManager.default.fileExists(atPath: $0.path) }
-        setLoaded(files.compactMap(FileItem.init))
-        if errorMessage != nil { errorMessage = nil }
+    /// The folder is taking long to read (a network share, a disk spinning up).
+    @Published private(set) var isLoading = false
+    private var loadGeneration = 0
+    /// A reload asked for while the same folder was still being read: done once, after it.
+    /// Without this a hung share would collect one more blocked thread per file event.
+    private var needsReload = false
+    private var loadingKey: LoadKey?
+    private var loadHandlers: [() -> Void] = []
+    /// The folder that didn't answer in time last time: don't make the window wait again.
+    private var slowFolder: URL?
+
+    private struct LoadKey: Equatable { let url: URL; let hidden: Bool; let recents: Bool }
+
+    private struct Listing {
+        var items: [FileItem] = []
+        var freeSpace: Int64?
+        var error: String?
+    }
+
+    /// Runs once the items of the current folder are there: right away for anything local
+    /// (see BoundedRead), later for a slow folder — or never, if the user leaves it first.
+    func whenLoaded(_ handler: @escaping () -> Void) {
+        if isLoading { loadHandlers.append(handler) } else { handler() }
     }
 
     func reload() {
-        if recentsMode { reloadRecents(); return }
         // items holds search results — a directory listing would overwrite them.
         // Explicit reasons to reload (a file operation, ⌘R) refresh the results
         // themselves. The background watcher never gets here at all, see
         // scheduleWatcherReload().
-        if isShowingSearchResults { performSearch(); return }
+        if !recentsMode, isShowingSearchResults { performSearch(); return }
+        let key = LoadKey(url: currentURL, hidden: showHidden, recents: recentsMode)
+        if isLoading, loadingKey == key { needsReload = true; return }
+        loadGeneration += 1
+        let generation = loadGeneration
+        loadingKey = key
+        needsReload = false
+        let recents = recentsMode ? RecentsStore.shared.items : nil
+        let patience = slowFolder == currentURL ? 0 : BoundedRead.patience
+        let listing = BoundedRead.run(patience: patience) {
+            recents.map(Self.readRecents) ?? Self.read(key.url, includeHidden: key.hidden)
+        } late: { [weak self] listing in
+            guard let self, self.loadGeneration == generation else { return }
+            self.finishLoading(listing)
+        }
+        if let listing {
+            finishLoading(listing)
+        } else {
+            slowFolder = currentURL
+            if !isLoading { isLoading = true }
+        }
+    }
+
+    private nonisolated static func read(_ url: URL, includeHidden: Bool) -> Listing {
         do {
             // Not contentsOfDirectory directly: FileItem.contentURLs is the single
             // directory-reading entry point, and Finder's merge of /Applications with
             // /System/Applications lives there (see its comment).
-            let urls = try FileItem.contentURLs(in: currentURL, includeHidden: showHidden)
-            var newItems = urls.compactMap(FileItem.init)
+            let urls = try FileItem.contentURLs(in: url, includeHidden: includeHidden)
+            return Listing(items: urls.compactMap(FileItem.init), freeSpace: freeSpace(at: url))
+        } catch {
+            return Listing(error: error.localizedDescription)
+        }
+    }
+
+    /// Recent files (from the shared RecentsStore), most recent first — without
+    /// applySort, to keep that order; vanished ones are dropped.
+    private nonisolated static func readRecents(_ urls: [URL]) -> Listing {
+        Listing(items: urls.filter { FileManager.default.fileExists(atPath: $0.path) }.compactMap(FileItem.init))
+    }
+
+    private func finishLoading(_ listing: Listing) {
+        let wasSlow = isLoading
+        if isLoading { isLoading = false }
+        if !wasSlow, slowFolder == currentURL { slowFolder = nil }
+        // De-dup: the recursive FSEvents stream on currentURL often fires for changes
+        // deep in the subtree that don't affect the listing itself — then the new items are
+        // identical to the current ones, and reassigning @Published items would cause
+        // an idle redraw of the whole pane (FileItem's == compares every field:
+        // name/size/date/kind). applyFilter skips it. @Published sends objectWillChange even
+        // for an equal value, so errorMessage too is reset only if it differs — otherwise
+        // every background reload triggered a re-render (an open context menu/submenu
+        // flickered).
+        if errorMessage != listing.error { errorMessage = listing.error }
+        var newItems = listing.items
+        if !recentsMode {
             stampFolderSizes(&newItems)
             newItems.sort(by: isBefore)
-            // De-dup: the recursive FSEvents stream on currentURL often fires for changes
-            // deep in the subtree that don't affect the listing itself — then newItems is
-            // identical to the current one, and reassigning @Published items would cause
-            // an idle redraw of the whole pane (FileItem's == compares every field:
-            // name/size/date/kind). Skip it. @Published sends objectWillChange even for an
-            // equal value, so errorMessage too is reset only if it was actually set —
-            // otherwise every background reload triggered a re-render (an open context
-            // menu/submenu flickered).
-            if errorMessage != nil { errorMessage = nil }
-            setLoaded(newItems)
-            updateFreeSpace()
-        } catch {
-            setLoaded([])
-            errorMessage = error.localizedDescription
+            if listing.error == nil, freeSpace != listing.freeSpace { freeSpace = listing.freeSpace }
         }
+        setLoaded(newItems)
+        let handlers = loadHandlers
+        loadHandlers = []
+        handlers.forEach { $0() }
+        if needsReload { reload() }
+    }
+
+    /// Drops a read still running: its folder (or mode) is no longer the one on screen.
+    private func abandonLoading() {
+        loadGeneration += 1
+        loadHandlers = []
+        needsReload = false
+        if isLoading { isLoading = false }
     }
 
     /// The single door through which a read listing enters the pane. The de-dup moved
@@ -353,6 +425,12 @@ final class PaneViewModel: ObservableObject, Identifiable {
     private func setLoaded(_ newItems: [FileItem]) {
         allItems = newItems
         applyFilter()
+    }
+
+    private func showNothingYet() {
+        setLoaded([])
+        if errorMessage != nil { errorMessage = nil }
+        if freeSpace != nil { freeSpace = nil }
     }
 
     private func applyFilter() {
@@ -372,11 +450,11 @@ final class PaneViewModel: ObservableObject, Identifiable {
     /// noticeably smaller and disagrees with what the user sees in the system.
     /// It is APFS-only in practice, though: on exFAT/FAT (a USB stick) it reports 0 while
     /// the volume is nearly empty (measured), so 0 falls back to the plain capacity.
-    private func updateFreeSpace() {
-        let values = try? currentURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
-        var capacity = values?.volumeAvailableCapacityForImportantUsage
-        if capacity ?? 0 == 0, let plain = values?.volumeAvailableCapacity { capacity = Int64(plain) }
-        if capacity != freeSpace { freeSpace = capacity }
+    private nonisolated static func freeSpace(at url: URL) -> Int64? {
+        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        let capacity = values?.volumeAvailableCapacityForImportantUsage
+        if capacity ?? 0 == 0, let plain = values?.volumeAvailableCapacity { return Int64(plain) }
+        return capacity
     }
 
     /// "Group By" doesn't draw separate sections with headers (Table can't do that) —
@@ -446,49 +524,81 @@ final class PaneViewModel: ObservableObject, Identifiable {
         }
 
         searchTask?.cancel()
+        abandonLoading()
         isSearching = true
         errorMessage = nil
         let root = currentURL
         let includeHidden = showHidden
+        // Repeating the same search (after a file operation, ⌘R) keeps the old results on
+        // screen until the new ones are complete, instead of rebuilding the list from zero.
+        let signature = "\(root.path)\u{0}\(query)\u{0}\(useRegexSearch)\u{0}\(includeHidden)"
+        let isRepeat = signature == shownSearch
+        shownSearch = nil
 
-        // Task (not .detached) inherits the MainActor — the code before/after the await
-        // below runs on the MainActor without a manual hop, and the heavy disk walk goes
-        // to the background only for the duration of the await itself, thanks to
-        // Self.search(...), which is isolated separately.
         searchTask = Task {
-            let results = await Self.search(in: root, query: query, regex: regex, includeHidden: includeHidden)
+            var results: [FileItem] = []
+            var isFirst = true
+            // Results show up while the walk is still running. Cancelling this task ends the
+            // stream, which cancels the walk itself (see `search`).
+            for await batch in Self.search(in: root, query: query, regex: regex, includeHidden: includeHidden) {
+                guard !Task.isCancelled else { return }
+                results += batch
+                if !isRepeat {
+                    setLoaded(results.sorted(by: isBefore))
+                    // Results of a different query stay selected otherwise.
+                    if isFirst { selection.formIntersection(Set(items.map(\.id))) }
+                    isFirst = false
+                }
+            }
             guard !Task.isCancelled else { return }
-            setLoaded(results)
-            applySort()
+            setLoaded(results.sorted(by: isBefore))
             isSearching = false
+            shownSearch = signature
         }
     }
 
-    private static func search(
+    /// Walks the tree in the background, delivering matches in batches: the first as soon as
+    /// there is one, then at growing intervals (every batch re-sorts and redraws the list).
+    private nonisolated static func search(
         in root: URL, query: String, regex: NSRegularExpression?, includeHidden: Bool
-    ) async -> [FileItem] {
-        await Task.detached {
-            var results: [FileItem] = []
-            let enumerator = FileManager.default.enumerator(
-                at: root,
-                includingPropertiesForKeys: FileItem.resourceKeys,
-                options: includeHidden ? [] : [.skipsHiddenFiles]
-            )
-            while let url = enumerator?.nextObject() as? URL {
-                if Task.isCancelled { break }
-                let name = url.lastPathComponent
-                let matches: Bool
-                if let regex {
-                    matches = regex.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil
-                } else {
-                    matches = name.localizedCaseInsensitiveContains(query)
+    ) -> AsyncStream<[FileItem]> {
+        AsyncStream { continuation in
+            let walk = Task.detached(priority: .userInitiated) {
+                var batch: [FileItem] = []
+                var interval = 0.2
+                var lastSent = Date.distantPast
+                let enumerator = FileManager.default.enumerator(
+                    at: root,
+                    includingPropertiesForKeys: FileItem.resourceKeys,
+                    options: includeHidden ? [] : [.skipsHiddenFiles]
+                )
+                while !Task.isCancelled {
+                    // The enumerator autoreleases a URL per entry; on a whole disk that adds up.
+                    let more: Bool = autoreleasepool {
+                        guard let url = enumerator?.nextObject() as? URL else { return false }
+                        let name = url.lastPathComponent
+                        let matches: Bool
+                        if let regex {
+                            matches = regex.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil
+                        } else {
+                            matches = name.localizedCaseInsensitiveContains(query)
+                        }
+                        if matches, let item = FileItem(url: url) { batch.append(item) }
+                        return true
+                    }
+                    guard more else { break }
+                    if !batch.isEmpty, Date().timeIntervalSince(lastSent) >= interval {
+                        continuation.yield(batch)
+                        batch = []
+                        lastSent = Date()
+                        interval = min(2, interval * 1.5)
+                    }
                 }
-                if matches, let item = FileItem(url: url) {
-                    results.append(item)
-                }
+                if !batch.isEmpty { continuation.yield(batch) }
+                continuation.finish()
             }
-            return results
-        }.value
+            continuation.onTermination = { _ in walk.cancel() }
+        }
     }
 
     /// Close the search and return to the normal directory listing (the "×" button, clearing
@@ -506,6 +616,7 @@ final class PaneViewModel: ObservableObject, Identifiable {
         searchTask?.cancel()
         searchTask = nil
         isSearching = false
+        shownSearch = nil
         searchQuery = ""
     }
 

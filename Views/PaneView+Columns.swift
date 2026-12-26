@@ -193,6 +193,20 @@ extension PaneView {
 
         let cached = forceReload ? [:] : Dictionary(columnChain.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
 
+        // The missing parents are read together, without freezing the window: on a slow disk
+        // their columns start out empty and fill in later.
+        let missing = ancestors.dropLast().filter { cached[$0] == nil }
+        let includeHidden = model.showHidden
+        let read: [URL: [FileItem]] = missing.isEmpty ? [:] : BoundedRead.run {
+            Dictionary(missing.map { ($0, FileItem.loadItems(in: $0, includeHidden: includeHidden)) }, uniquingKeysWith: { a, _ in a })
+        } late: { late in
+            guard model.showHidden == includeHidden else { return }
+            for index in columnChain.indices.dropLast() {
+                guard let items = late[columnChain[index].id] else { continue }
+                columnChain[index] = ColumnEntry(id: columnChain[index].id, items: items, selectedChildURL: columnChain[index].selectedChildURL)
+            }
+        } ?? [:]
+
         columnChain = ancestors.enumerated().map { index, dir in
             let isLast = index == ancestors.count - 1
             let selectedChild = isLast ? nil : ancestors[index + 1]
@@ -200,7 +214,7 @@ extension PaneView {
             if isLast { return ColumnEntry(id: dir, items: model.items, selectedChildURL: nil) }
             // The parent was already loaded — reuse its items (no disk access),
             // updating only the highlighted child. Otherwise read from disk.
-            let items = cached[dir]?.items ?? FileItem.loadItems(in: dir, includeHidden: model.showHidden)
+            let items = cached[dir]?.items ?? read[dir] ?? []
             return ColumnEntry(id: dir, items: items, selectedChildURL: selectedChild)
         }
     }
@@ -359,7 +373,7 @@ extension PaneView {
             cancelPendingRename()
             if item.isNavigableFolder {
                 model.navigate(to: item.url.resolvingSymlinksInPath())
-                if let first = model.items.first { model.selection = [first.id] }
+                model.whenLoaded { if let first = model.items.first { model.selection = [first.id] } }
             } else {
                 model.open(item)
             }
@@ -377,7 +391,7 @@ extension PaneView {
         } else {
             // Not the last column: make it the current directory (columns to the right are
             // cut off by rebuilding the chain), and the item gets selected in it. navigate
-            // reloads model.items synchronously, so the selection can be set right away.
+            // clears the selection synchronously, so the new one can be set right away.
             // Reset the stale preview column (from a deeper level) — otherwise it would stay
             // on the right: updatePreviewColumn doesn't collapse it by itself for a
             // file/empty selection, and onChange(currentURL) only clears a collision with the

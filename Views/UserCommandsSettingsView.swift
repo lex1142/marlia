@@ -9,6 +9,9 @@ struct SettingsView: View {
 
     var body: some View {
         TabView(selection: $tab) {
+            GeneralSettingsView()
+                .tabItem { Label("General", systemImage: "gearshape") }
+                .tag("general")
             ShortcutSettingsView()
                 .tabItem { Label("Shortcuts", systemImage: "keyboard") }
                 .tag("shortcuts")

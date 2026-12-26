@@ -386,6 +386,26 @@ The result was compared with `FileManager.copyItem` in a harness (data, modes, f
 blocks used; clone, another APFS volume, exFAT). If you touch the flags, compare again. Beware when writing
 such a harness: `chmod -N` on a fifo blocks forever. SMB wasn't tested.
 
+**Running operations are app-wide** (`Models/OperationCenter.swift`). Everything that writes to the disk
+registers with `OperationCenter.shared.begin` and must reach `end` even if its window has been closed:
+quitting waits for it (`whenIdle`), so a forgotten `end` means the app never quits by itself. The same
+list feeds the HUD in every window, the Dock progress and the finish notification. Quitting or closing the
+last window during an operation offers Finish, Then Quit / Stop and Quit / Cancel.
+`applicationShouldTerminateAfterLastWindowClosed` returns false while something runs: AppKit counts alerts
+as windows too, so without another visible window dismissing the quit question triggered a second quit
+and dropped the "Finish" answer.
+**Don't start a modal loop from a main-queue block** (`Task { @MainActor }`, `DispatchQueue.main.async`):
+the main queue can't run anything else until the alert closes, so other operations' progress and
+completions stall. `OperationCenter.report(alert)` shows alerts from completions through `RunLoop.main.perform`, and
+"Finish, Then Quit" waits until they are read (measured in a harness; a harness that called the quit alert from an async function hung for this reason).
+
+**Name conflicts are all asked before anything is transferred** (`AppState.findConflicts` →
+`advanceConflicts` → `settle`), so Cancel leaves everything as it was. "Do the same" answers questions of
+the same kind only: an answer given for a file doesn't decide about folders. Merging
+(`FileOperationService.planMerge`) expands two folders into units, so undo records the files that were
+really transferred; a merged move removes source folders only once they are empty. "Newer" allows 2 seconds, FAT's
+timestamp resolution.
+
 **Workspaces are real directories full of symlinks**, not an abstract list. `WorkspaceStore` manages
 folders under `~/Library/Application Support/Marlia/Workspaces/`; "adding" a file creates a symlink
 inside a workspace folder pointing at the original (never copies/moves it), so opening a workspace is
@@ -646,8 +666,7 @@ build (no such key) still restores, and a session saved now carries it.
 (`Models/UndoHistory.swift`). It used to be a single `lastAction` plus an `undone` flag, so a second
 ⌘Z did nothing. The part that makes this more than "turn the field into an array": entries hold
 *paths*, and paths change behind the app's back — a file renamed by hand in Finder, deleted, a volume
-unmounted. Every `FileManager` call on the undo path goes through `try?`, so an inapplicable entry
-would fail silently while the stack advanced — ⌘Z would *appear* to work and change nothing. So
+unmounted. An inapplicable entry would fail while the stack advanced — ⌘Z would *appear* to work and change nothing. So
 `UndoHistory.pruned(_:undoing:)` filters each entry against what actually exists and returns nil when
 nothing is left; `undo()` then walks down to the first applicable entry, which also makes the stack
 self-cleaning. Pruning is per-pair rather than all-or-nothing: if one of ten copied files was deleted
@@ -666,6 +685,12 @@ documented for the View menu's column submenu). The type is kept free of UI depe
 scratchpad harness can compile and exercise it against a real directory — multi-step undo/redo, redo
 being cut off by a new operation, stale and partially-stale entries, a name reoccupied by an unrelated
 file, and the depth limit.
+
+**Undo steps run in the background** (`UndoHistoryStore.step`), because undoing a move from another disk
+copies everything back. The step works on a copy of the stacks; actions recorded meanwhile wait in
+`recordedMeanwhile`, so always record through `UndoHistoryStore.record`, never by mutating `history`
+directly. A pair that fails is reported and dropped (kept, it would block everything below it); what a
+cancel didn't reach stays on the stack.
 
 **Batch rename runs in two phases, and that is a data-safety requirement, not caution**
 (`FileOperationService.performBatchRename`). A batch may contain files swapping names with each other
@@ -699,6 +724,19 @@ exists. Two deliberate properties: the selection is **not** pruned when the filt
 clearing the filter brings a selection back intact, while operations stay safe because `selectedItems`
 is computed from the visible list), and navigating to another folder clears the filter text but leaves
 the bar open — a filter carried into a new folder would show a near-empty list for no visible reason.
+
+**Folders are read off the main thread, but the main thread waits 0.15 s for the result**
+(`Services/BoundedRead.swift`). A local folder is ready by then and everything behaves as if the read were
+synchronous; a slow disk or share shows "Loading…" and delivers later. So after `navigate`/`reload` the
+items may not be there yet: anything that needs them (selecting the new item, renaming it) goes through
+`pane.whenLoaded { … }`.
+
+**Search is a stream of batches** (`PaneViewModel`). Matches appear while the walk goes on, and a new query
+really cancels the old walk. Repeating a search keeps the list on screen until the new results replace it.
+
+**The update check is opt-in** (`Services/UpdateChecker.swift`), since the site promises that the app goes to
+the network only when asked. It's one GET to the GitHub API, limited to 60 an hour per IP, and it only opens
+the download page. The site's Privacy section describes it; change both together.
 
 **The command palette and Go to Folder are one picker over the main menu** (`Views/QuickPicker.swift`).
 The palette has no list of its own: it walks `NSApp.mainMenu` when it opens (after

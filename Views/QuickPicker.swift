@@ -449,8 +449,10 @@ final class FolderSource: QuickPickerSource {
             pane.navigate(to: url.resolvingSymlinksInPath())
         } else {
             pane.navigate(to: url.deletingLastPathComponent().resolvingSymlinksInPath())
-            if let item = pane.items.first(where: { $0.name == url.lastPathComponent }) {
-                pane.selection = [item.id]
+            pane.whenLoaded {
+                if let item = pane.items.first(where: { $0.name == url.lastPathComponent }) {
+                    pane.selection = [item.id]
+                }
             }
         }
         state.focusActivePane()

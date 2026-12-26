@@ -17,17 +17,21 @@ final class OperationProgress: ObservableObject, Identifiable {
     @Published private(set) var secondsLeft: TimeInterval?
     @Published private(set) var isPaused = false
     @Published private(set) var isCancelled = false
-    /// Set by AppState.endOperation: a quick operation ends before its row is ever shown.
-    var isFinished = false
+    let startedAt = Date()
+    /// false for steps that must not stop halfway (a two-phase batch rename, installing an
+    /// app): the row then has no Pause/Cancel, and quitting waits for them.
+    let isInterruptible: Bool
 
     private var rate = OperationRate()
     private var rateShownAt: TimeInterval = 0
 
     /// The actual pause/cancel lives in OperationControl.swift. The @Published fields above
     /// merely mirror its state for the HUD; blocking/stopping the work happens there.
-    let control = OperationControl()
+    let control: OperationControl
 
-    init(title: String, snapshot: OperationSnapshot? = nil) {
+    init(title: String, snapshot: OperationSnapshot? = nil, control: OperationControl = OperationControl(), isInterruptible: Bool = true) {
+        self.control = control
+        self.isInterruptible = isInterruptible
         self.title = title
         self.snapshot = snapshot
     }
@@ -75,6 +79,21 @@ final class OperationProgress: ObservableObject, Identifiable {
     }
 }
 
+/// The HUD in the window corner: every running operation, in every window. A view of its own,
+/// so that the list changing doesn't re-render the panes (see PanesRootView).
+struct OperationsOverlay: View {
+    @ObservedObject private var center = OperationCenter.shared
+
+    var body: some View {
+        if !center.visible.isEmpty {
+            VStack(alignment: .trailing, spacing: 8) {
+                ForEach(center.visible) { OperationProgressRow(op: $0) }
+            }
+            .padding(14)
+        }
+    }
+}
+
 /// One row of the HUD overlay: the title, a progress bar (or a spinner while the total is
 /// unknown) and, where the operation reports them, sizes, files, speed and time left.
 struct OperationProgressRow: View {
@@ -91,23 +110,25 @@ struct OperationProgressRow: View {
 
                 Spacer(minLength: 4)
 
-                Button {
-                    op.togglePause()
-                } label: {
-                    Image(systemName: op.isPaused ? "play.fill" : "pause.fill")
-                }
-                .buttonStyle(.plain)
-                .help(op.isPaused ? "Resume" : "Pause")
-                .accessibilityLabel(op.isPaused ? "Resume" : "Pause")
+                if op.isInterruptible {
+                    Button {
+                        op.togglePause()
+                    } label: {
+                        Image(systemName: op.isPaused ? "play.fill" : "pause.fill")
+                    }
+                    .buttonStyle(.plain)
+                    .help(op.isPaused ? "Resume" : "Pause")
+                    .accessibilityLabel(op.isPaused ? "Resume" : "Pause")
 
-                Button {
-                    op.cancel()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
+                    Button {
+                        op.cancel()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .buttonStyle(.plain)
+                    .help("Cancel")
+                    .accessibilityLabel("Cancel")
                 }
-                .buttonStyle(.plain)
-                .help("Cancel")
-                .accessibilityLabel("Cancel")
             }
             .foregroundStyle(.primary)
             .disabled(op.isCancelled)

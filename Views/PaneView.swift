@@ -885,10 +885,12 @@ struct PaneView: View {
         // shown by the preview column on selection, and entering would leave focus in
         // an empty column (there's nowhere to move inside). Entering an empty folder
         // to work in it is done by double-click.
-        let contents = FileItem.loadItems(in: resolved, includeHidden: model.showHidden)
-        guard !contents.isEmpty else { return }
+        let includeHidden = model.showHidden
+        // nil: too slow to tell, so enter it and let the pane show that it's loading.
+        let contents = BoundedRead.run({ FileItem.loadItems(in: resolved, includeHidden: includeHidden) }, late: { _ in })
+        if let contents, contents.isEmpty { return }
         model.navigate(to: resolved)
-        if let first = model.items.first { model.selection = [first.id] }
+        model.whenLoaded { if let first = model.items.first { model.selection = [first.id] } }
         keyFocusTrigger += 1  // the new active column has to take first responder (for ↑↓)
     }
 
@@ -901,6 +903,10 @@ struct PaneView: View {
         let leaving = model.currentURL.resolvingSymlinksInPath().standardizedFileURL
         let leavingItems = model.items // the contents of the folder being left are already loaded
         model.goUp()
+        model.whenLoaded { selectFolderLeft(leaving, contents: leavingItems) }
+    }
+
+    private func selectFolderLeft(_ leaving: URL, contents leavingItems: [FileItem]) {
         guard let item = model.items.first(where: {
             $0.url.resolvingSymlinksInPath().standardizedFileURL == leaving
         }) else { return }
@@ -1243,6 +1249,9 @@ struct PaneView: View {
         HStack {
             if let error = model.errorMessage {
                 Text(error).foregroundStyle(Color(nsColor: theme.palette.error))
+            } else if model.isLoading, model.items.isEmpty {
+                ProgressView().controlSize(.mini)
+                Text("Loading…")
             } else {
                 Text(model.items.count == 1 ? "1 item" : "\(model.items.count) items")
                 if !model.selection.isEmpty {

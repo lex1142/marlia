@@ -5,7 +5,11 @@ import AppKit
 enum TransferMode: Codable { case copy, move }
 
 /// What to do when the destination already has an item with the same name.
-enum ConflictAction { case replace, skip, keepBoth }
+/// `merge` is for two folders: their contents are combined, and the policy decides about
+/// files that exist in both.
+enum ConflictAction: Equatable { case replace, skip, keepBoth, merge(MergePolicy) }
+
+enum MergePolicy: CaseIterable { case keepNewer, replace, keepExisting }
 
 /// Performs copy/move/delete in the background — on the app-wide DiskOperationQueue
 /// (see its comment), so concurrent operations from different windows/tabs don't
@@ -25,9 +29,9 @@ final class FileOperationService {
     /// Measures every item for which `needsWalk` is true; the others (a rename within a
     /// volume, however big the folder) count as one step each. Returns running totals: entry
     /// i is what must be done once items 0...i are. nil when cancelled.
-    private static func measure(_ items: [FileItem], reporter: OperationReporter, countsBytes: Bool = true,
-                                isSkipped: (FileItem) -> Bool = { _ in false },
-                                needsWalk: (FileItem) -> Bool) -> [(files: Int, bytes: Int64)]? {
+    private static func measure<Item>(_ items: [Item], url: (Item) -> URL, reporter: OperationReporter, countsBytes: Bool = true,
+                                      isSkipped: (Item) -> Bool = { _ in false },
+                                      needsWalk: (Item) -> Bool) -> [(files: Int, bytes: Int64)]? {
         reporter.setPhase(.preparing)
         var totals: [(files: Int, bytes: Int64)] = []
         var files = 0
@@ -37,7 +41,7 @@ final class FileOperationService {
             if isSkipped(item) {
                 // Nothing to do, nothing to count.
             } else if needsWalk(item) {
-                guard let size = TreeOperations.measure(item.url, countsBytes: countsBytes, reporter: reporter) else { return nil }
+                guard let size = TreeOperations.measure(url(item), countsBytes: countsBytes, reporter: reporter) else { return nil }
                 files += size.files
                 bytes += size.bytes
             } else {
@@ -50,11 +54,71 @@ final class FileOperationService {
         return totals
     }
 
+    /// One thing to copy or move. Normally one per selected item; merging two folders turns
+    /// into one per file or folder that is missing from the destination or replaces something.
+    private struct Unit {
+        let source: URL
+        let target: URL
+        /// What to do if `target` exists.
+        var onConflict: ConflictAction
+        var name: String { source.lastPathComponent }
+    }
+
+    /// `modified` dates closer than this count as equal: FAT stores them with 2 s precision.
+    static let dateTolerance: TimeInterval = 2
+
+    /// A folder that can be merged (a package such as an .app is treated as a file, a symlink
+    /// is a link even if it leads to a folder).
+    static func isMergeableFolder(_ url: URL) -> Bool {
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey])
+        return values?.isDirectory == true && values?.isPackage != true && values?.isSymbolicLink != true
+    }
+
+    static func canMerge(_ source: URL, into target: URL) -> Bool {
+        isMergeableFolder(source) && isMergeableFolder(target)
+            // One inside the other: the walk would run into what it is changing.
+            && !destinationIsWithinSource(target, source: source) && !destinationIsWithinSource(source, source: target)
+    }
+
+    /// Plans merging `source` into the existing folder `target`. `folders` collects the source
+    /// folders, parents first: after a move the emptied ones are removed.
+    private static func planMerge(_ source: URL, into target: URL, policy: MergePolicy,
+                                  units: inout [Unit], folders: inout [URL]) throws {
+        folders.append(source)
+        func modified(_ url: URL) -> Date {
+            (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+        }
+        for child in try FileManager.default.contentsOfDirectory(at: source, includingPropertiesForKeys: nil) {
+            let existing = target.appendingPathComponent(child.lastPathComponent)
+            guard TreeOperations.exists(existing) else {
+                units.append(Unit(source: child, target: existing, onConflict: .keepBoth))
+                continue
+            }
+            // Finder's window settings, not the user's data.
+            if child.lastPathComponent == ".DS_Store" { continue }
+            if isMergeableFolder(child), isMergeableFolder(existing) {
+                try planMerge(child, into: existing, policy: policy, units: &units, folders: &folders)
+                continue
+            }
+            let action: ConflictAction
+            if isMergeableFolder(child) != isMergeableFolder(existing) {
+                action = .keepBoth   // a file against a folder: never lose either
+            } else {
+                switch policy {
+                case .replace: action = .replace
+                case .keepExisting: action = .skip
+                case .keepNewer: action = modified(child).timeIntervalSince(modified(existing)) > dateTolerance ? .replace : .skip
+                }
+            }
+            units.append(Unit(source: child, target: existing, onConflict: action))
+        }
+    }
+
     /// Copies/moves items into destination. `resolutions` holds the decisions for
-    /// conflicting names (replace/skip/keepBoth), collected beforehand through the dialog;
-    /// items without a conflict or without an entry in resolutions have no conflict —
-    /// they're transferred as is. completion receives (from, to) pairs for the items
-    /// actually transferred — the caller needs them to be able to undo the operation.
+    /// conflicting names, collected beforehand through the dialog; items without a conflict
+    /// or without an entry in resolutions have no conflict — they're transferred as is.
+    /// completion receives (from, to) pairs for what was actually transferred — the caller
+    /// needs them to be able to undo the operation.
     func transfer(
         items: [FileItem],
         to destination: URL,
@@ -68,15 +132,33 @@ final class FileOperationService {
             var errors: [String] = []
             var performed: [(src: URL, dst: URL)] = []
             let reporter = Self.makeReporter(control, onProgress)
+            reporter.setPhase(.preparing)
+            var units: [Unit] = []
+            var mergedFolders: [URL] = []
+            for item in items {
+                let target = destination.appendingPathComponent(item.name)
+                let action = resolutions[item.id] ?? .keepBoth
+                if case .merge(let policy) = action, Self.canMerge(item.url, into: target) {
+                    do {
+                        try Self.planMerge(item.url, into: target, policy: policy, units: &units, folders: &mergedFolders)
+                    } catch {
+                        errors.append("\(item.name): \(error.localizedDescription)")
+                    }
+                } else {
+                    units.append(Unit(source: item.url, target: target, onConflict: action))
+                }
+            }
             // FAT/exFAT and similar: copy without leaving `._name` twins (see PlainCopy).
             let foreignTarget = !PlainCopy.volumeStoresExtendedAttributes(destination)
-            let totals = Self.measure(items, reporter: reporter,
-                                      isSkipped: { resolutions[$0.id] == .skip },
-                                      needsWalk: { mode == .copy || !PlainCopy.sameVolume($0.url, destination) })
-            for (index, item) in items.enumerated() {
+            let totals = Self.measure(units, url: { $0.source }, reporter: reporter,
+                                      isSkipped: { $0.onConflict == .skip },
+                                      needsWalk: { mode == .copy || !PlainCopy.sameVolume($0.source, destination) })
+            for (index, unit) in units.enumerated() {
                 guard let totals, reporter.checkpoint() else { break }
                 defer { reporter.settle(files: totals[index].files, bytes: totals[index].bytes) }
-                let dst = destination.appendingPathComponent(item.name)
+                let source = unit.source
+                let dst = unit.target
+                let folder = dst.deletingLastPathComponent()
                 // The target is the item itself — i.e. copying/moving it to where it
                 // already is. For a move there's nothing to do, but copying into its own
                 // folder is a meaningful "make a copy next to it" (file 2.txt), like ⌘D
@@ -84,16 +166,16 @@ final class FileOperationService {
                 // was silently skipped. The name is chosen below (uniqueURL); no conflict
                 // dialog is needed here: there's nothing to overwrite the original with
                 // but itself.
-                let isCopyBesideItself = dst == item.url && mode == .copy
-                if dst == item.url, !isCopyBesideItself { continue }
+                let isCopyBesideItself = dst == source && mode == .copy
+                if dst == source, !isCopyBesideItself { continue }
 
                 // Copying a folder into itself/its own subfolder with a plain copyItem
                 // would recurse forever (the fresh copy ends up inside the source and gets
                 // copied again…). The copy is made via staging outside the source (below).
                 // Moving into itself makes no sense — that's reported as an error.
-                let withinSource = Self.destinationIsWithinSource(destination, source: item.url)
+                let withinSource = Self.destinationIsWithinSource(folder, source: source)
                 if withinSource, mode == .move {
-                    errors.append("\(item.name): a folder can’t be moved into itself")
+                    errors.append("\(unit.name): a folder can’t be moved into itself")
                     continue
                 }
 
@@ -102,27 +184,28 @@ final class FileOperationService {
                 if isCopyBesideItself {
                     finalDst = Self.uniqueURL(for: dst)
                 } else if FileManager.default.fileExists(atPath: dst.path) {
-                    switch resolutions[item.id] ?? .keepBoth {
+                    switch unit.onConflict {
                     case .skip: continue
                     case .replace: replacesExisting = true
-                    case .keepBoth: finalDst = Self.uniqueURL(for: dst)
+                    // .merge gets here only if the folders can't be merged after all.
+                    case .keepBoth, .merge: finalDst = Self.uniqueURL(for: dst)
                     }
                 }
                 let target = finalDst
                 // Checked before the work: afterwards a renamed item is no longer there.
-                let isRename = mode == .move && PlainCopy.sameVolume(item.url, destination)
+                let isRename = mode == .move && PlainCopy.sameVolume(source, destination)
                 let perform = {
                     if withinSource {
                         // A single copy: snapshot the source into a temporary folder OUTSIDE
                         // its subtree, then move the snapshot into place — no recursion (see
                         // copyIntoSelf).
-                        try Self.copyIntoSelf(source: item.url, to: target, reporter: reporter)
+                        try Self.copyIntoSelf(source: source, to: target, reporter: reporter)
                     } else if isRename {
-                        reporter.startFile(item.name)
-                        try FileManager.default.moveItem(at: item.url, to: target)
+                        reporter.startFile(unit.name)
+                        try FileManager.default.moveItem(at: source, to: target)
                     } else {
                         // Across volumes a move is a copy plus a delete (below).
-                        try Self.copy(item.url, to: target, foreignTarget: foreignTarget, reporter: reporter)
+                        try Self.copy(source, to: target, foreignTarget: foreignTarget, reporter: reporter)
                     }
                 }
                 do {
@@ -137,7 +220,7 @@ final class FileOperationService {
                 } catch is CancellationError {
                     break
                 } catch {
-                    errors.append("\(item.name): \(error.localizedDescription)")
+                    errors.append("\(unit.name): \(error.localizedDescription)")
                     continue
                 }
                 // Outside `replacing`: by now the copy is complete and stays, whatever
@@ -146,25 +229,35 @@ final class FileOperationService {
                     reporter.setPhase(.removingOriginals)
                     defer { reporter.setPhase(.running) }
                     do {
-                        try FileManager.default.removeItem(at: item.url)
+                        try FileManager.default.removeItem(at: source)
                     } catch {
-                        errors.append("\(item.name): copied, but the original couldn’t be removed. \(error.localizedDescription)")
+                        errors.append("\(unit.name): copied, but the original couldn’t be removed. \(error.localizedDescription)")
                         continue
                     }
                 }
-                performed.append((item.url, finalDst))
+                performed.append((source, finalDst))
             }
+            if mode == .move { mergedFolders.reversed().forEach(Self.removeIfEmptied) }
             reporter.finish()
+            control.hadFailures = !errors.isEmpty
             // Snapshot into a let before handing off to a concurrent closure: Swift 5.10
             // rejected capturing a mutable var there. The loop is done, the value no longer
             // changes (see CLAUDE.md).
             let collectedErrors = errors
             let collectedPairs = performed
             Task { @MainActor in
-                if !collectedErrors.isEmpty { Self.showErrors(collectedErrors) }
                 completion(collectedPairs)
+                Self.showErrors(collectedErrors)
             }
         }
+    }
+
+    /// Removes a source folder a merge has emptied. rmdir refuses while anything is left
+    /// (skipped or failed files), so nothing can be lost here.
+    private static func removeIfEmptied(_ folder: URL) {
+        let left = try? FileManager.default.contentsOfDirectory(atPath: folder.path)
+        if left == [".DS_Store"] { unlink(folder.appendingPathComponent(".DS_Store").path) }
+        rmdir(folder.path)
     }
 
     private static func copy(_ source: URL, to destination: URL, foreignTarget: Bool, reporter: OperationReporter) throws {
@@ -182,8 +275,8 @@ final class FileOperationService {
         DiskOperationQueue.shared.addOperation {
             let result = Self.performBatchRename(plan)
             Task { @MainActor in
-                if !result.errors.isEmpty { Self.showErrors(result.errors) }
                 completion(result.performed)
+                Self.showErrors(result.errors)
             }
         }
     }
@@ -244,26 +337,38 @@ final class FileOperationService {
         items: [FileItem],
         control: OperationControl = OperationControl(),
         onProgress: @escaping ProgressHandler = { _ in },
-        completion: @escaping @MainActor ([(original: URL, trashed: URL)]) -> Void
+        completion: @escaping @MainActor ([(original: URL, trashed: URL)], [(item: FileItem, error: Error)]) -> Void
     ) {
         DiskOperationQueue.shared.addOperation {
             var performed: [(original: URL, trashed: URL)] = []
+            var failures: [(item: FileItem, error: Error)] = []
             let reporter = Self.makeReporter(control, onProgress)
-            let totals = Self.measure(items, reporter: reporter, needsWalk: { _ in false })
+            let totals = Self.measure(items, url: { $0.url }, reporter: reporter, needsWalk: { _ in false })
             for (index, item) in items.enumerated() {
                 guard let totals, reporter.checkpoint() else { break }
                 reporter.startFile(item.name)
                 var resultingURL: NSURL?
-                if (try? FileManager.default.trashItem(at: item.url, resultingItemURL: &resultingURL)) != nil,
-                   let trashed = resultingURL as URL? {
-                    performed.append((item.url, trashed))
+                do {
+                    try FileManager.default.trashItem(at: item.url, resultingItemURL: &resultingURL)
+                    if let trashed = resultingURL as URL? { performed.append((item.url, trashed)) }
+                } catch {
+                    failures.append((item, error))
                 }
                 reporter.settle(files: totals[index].files, bytes: 0)
             }
             reporter.finish()
+            control.hadFailures = !failures.isEmpty
             let collectedPairs = performed
-            Task { @MainActor in completion(collectedPairs) }
+            let collectedFailures = failures
+            Task { @MainActor in completion(collectedPairs, collectedFailures) }
         }
+    }
+
+    /// The volume has no Trash at all (network shares, some flash drives) — as opposed to an
+    /// item that can't be moved there.
+    static func isTrashUnavailable(_ error: Error) -> Bool {
+        let ns = error as NSError
+        return ns.domain == NSCocoaErrorDomain && ns.code == CocoaError.featureUnsupported.rawValue
     }
 
     /// A name that can safely be appended to a folder path: no path separator and not
@@ -281,18 +386,20 @@ final class FileOperationService {
     /// Error text for the UI when a name fails isValidItemName.
     static let invalidNameMessage = "A name can’t be empty or contain “/”."
 
-    func rename(item: FileItem, to newName: String, completion: @escaping @MainActor () -> Void) {
+    func rename(item: FileItem, to newName: String, completion: @escaping @MainActor (Error?) -> Void) {
         // The last line of defense: the caller has already checked the name
         // (AppState.rename), but every rename goes through this one path — the check
         // is repeated here so a new caller can't bypass it by oversight.
         guard Self.isValidItemName(newName) else {
-            Task { @MainActor in completion() }
+            Task { @MainActor in completion(CocoaError(.fileWriteInvalidFileName)) }
             return
         }
         DiskOperationQueue.shared.addOperation {
             let dst = item.url.deletingLastPathComponent().appendingPathComponent(newName)
-            try? FileManager.default.moveItem(at: item.url, to: dst)
-            Task { @MainActor in completion() }
+            var failure: Error?
+            do { try FileManager.default.moveItem(at: item.url, to: dst) } catch { failure = error }
+            let result = failure
+            Task { @MainActor in completion(result) }
         }
     }
 
@@ -307,7 +414,7 @@ final class FileOperationService {
             var errors: [String] = []
             var performed: [(src: URL, dst: URL)] = []
             let reporter = Self.makeReporter(control, onProgress)
-            let totals = Self.measure(items, reporter: reporter, needsWalk: { _ in true })
+            let totals = Self.measure(items, url: { $0.url }, reporter: reporter, needsWalk: { _ in true })
             for (index, item) in items.enumerated() {
                 guard let totals, reporter.checkpoint() else { break }
                 defer { reporter.settle(files: totals[index].files, bytes: totals[index].bytes) }
@@ -323,11 +430,12 @@ final class FileOperationService {
                 }
             }
             reporter.finish()
+            control.hadFailures = !errors.isEmpty
             let collectedErrors = errors
             let collectedPairs = performed
             Task { @MainActor in
-                if !collectedErrors.isEmpty { Self.showErrors(collectedErrors) }
                 completion(collectedPairs)
+                Self.showErrors(collectedErrors)
             }
         }
     }
@@ -343,7 +451,7 @@ final class FileOperationService {
             var errors: [String] = []
             let reporter = Self.makeReporter(control, onProgress)
             // Deleting takes time per file, not per byte, so sizes are left out.
-            let totals = Self.measure(items, reporter: reporter, countsBytes: false, needsWalk: { _ in true })
+            let totals = Self.measure(items, url: { $0.url }, reporter: reporter, countsBytes: false, needsWalk: { _ in true })
             for (index, item) in items.enumerated() {
                 guard let totals, reporter.checkpoint() else { break }
                 defer { reporter.settle(files: totals[index].files, bytes: 0) }
@@ -367,10 +475,11 @@ final class FileOperationService {
                 }
             }
             reporter.finish()
+            control.hadFailures = !errors.isEmpty
             let collectedErrors = errors
             Task { @MainActor in
-                if !collectedErrors.isEmpty { Self.showErrors(collectedErrors) }
                 completion()
+                Self.showErrors(collectedErrors)
             }
         }
     }
@@ -461,12 +570,17 @@ final class FileOperationService {
         }
     }
 
+    /// Shown after the completion, so the operation is over (row gone, undo recorded) while
+    /// the alert waits. A long list is cut: an alert taller than the screen hides its button.
     @MainActor
-    private static func showErrors(_ errors: [String]) {
+    static func showErrors(_ errors: [String], title: String = "Some Operations Failed") {
+        guard !errors.isEmpty else { return }
+        let shown = 12
         let alert = NSAlert()
-        alert.messageText = "Some Operations Failed"
-        alert.informativeText = errors.joined(separator: "\n")
+        alert.messageText = title
+        alert.informativeText = errors.prefix(shown).joined(separator: "\n")
+            + (errors.count > shown ? "\n…and \(errors.count - shown) more." : "")
         alert.alertStyle = .warning
-        alert.runModal()
+        OperationCenter.shared.report(alert)
     }
 }

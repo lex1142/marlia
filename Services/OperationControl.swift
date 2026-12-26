@@ -20,6 +20,14 @@ final class OperationControl {
     private var resumeHandler: (() -> Void)?
     private var cancelHandler: (() -> Void)?
 
+    private var _hadFailures = false
+
+    /// Set by the operation when some items failed (for the notification at the end).
+    var hadFailures: Bool {
+        get { condition.lock(); defer { condition.unlock() }; return _hadFailures }
+        set { condition.lock(); _hadFailures = newValue; condition.unlock() }
+    }
+
     var isCancelled: Bool {
         condition.lock(); defer { condition.unlock() }
         return _isCancelled

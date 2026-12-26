@@ -57,8 +57,10 @@ struct HelpView: View {
                     bullet("⌘D — duplicate, ⇧⌘N — new folder, ⌥⇧⌘N — new file.")
                     bullet("Rename: click the name of an already-selected item (Return/double-click opens files and enters folders instead).")
                     bullet("Drag and drop files between panes, tabs, separate windows, and Finder.")
-                    bullet("If a name already exists at the destination, a dialog offers Replace, Skip, or Keep Both, with an “apply to all” option for batches.")
-                    bullet("Longer operations show their progress in the window's corner: size and files done, speed, and time left. Pause and Cancel work in the middle of a file; a cancelled copy leaves nothing unfinished behind, and a file it was replacing stays.")
+                    bullet("If a name already exists at the destination, a dialog shows both items with size and date and offers Replace, Replace If Newer, Skip or Keep Both; “Do the same” answers for the rest. Cancel stops before anything is transferred.")
+                    bullet("Two folders with the same name can be merged: files that exist in only one of them are kept, and you choose what happens to those that exist in both.")
+                    bullet("Longer operations show their progress in the corner of every window and on the Dock icon: size and files done, speed, and time left. Pause and Cancel work in the middle of a file; a cancelled copy leaves nothing unfinished behind, and a file it was replacing stays.")
+                    bullet("Closing the last window or quitting during an operation asks whether to finish it first or stop it. If Marlia is in the background, a notification tells when a long operation is done.")
                     bullet("Copying to a FAT/exFAT flash drive or camera card doesn’t leave hidden “._” files next to your files (apps and installers keep theirs, so Gatekeeper still checks them).")
                     bullet("⌥⌘S — Calculate Folder Sizes: sizes the selected folders, or all of them, shown in the Size column with a bar for each item's share.")
                     bullet("⌥⌘L — Largest Files: the biggest files anywhere under the current folder; Return or double-click shows one in the pane.")
@@ -69,6 +71,7 @@ struct HelpView: View {
                     bullet("⌘Z — undo the last operation, ⇧⌘Z — redo it, up to 50 steps, across all windows and tabs.")
                     bullet("Covers copy, move, rename, trash, and new folder. Permanent delete is not undoable.")
                     bullet("The history survives quitting the app. Undoing a copy or a new item moves it to the Trash rather than deleting it.")
+                    bullet("Undoing a move to another disk copies the files back, with the same progress, Pause and Cancel.")
                 }
 
                 section("Your Own Commands") {
@@ -88,7 +91,7 @@ struct HelpView: View {
 
                 section("Search") {
                     bullet("⌘F — show the search bar for the active pane.")
-                    bullet("Searches recursively from the current folder. Toggle “.*” to match a regular expression instead of plain text.")
+                    bullet("Searches recursively from the current folder and shows matches as they are found. Toggle “.*” to match a regular expression instead of plain text.")
                 }
 
                 section("Workspaces") {
@@ -102,6 +105,10 @@ struct HelpView: View {
                 section("Sharing & Tools") {
                     bullet("Right-click a file → AirDrop…, or use the AirDrop entry in the sidebar, to send files to nearby devices.")
                     bullet("Right-click → Open Terminal Here to open Terminal.app in that folder.")
+                }
+
+                section("Updates") {
+                    bullet("Marlia ▸ Check for Updates… looks for a new version. Settings ▸ General can do it once a day; it’s off until you turn it on. Nothing is downloaded or installed by itself.")
                 }
 
                 section("Keyboard Shortcuts") {

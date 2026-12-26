@@ -24,13 +24,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MainMenuController.openGetInfoWindow = { AppWindowManager.shared.openGetInfo($0) }
         AppWindowManager.shared.openInitialWindows()
         NSApp.activate(ignoringOtherApps: true)
+        UpdateChecker.shared.start()
     }
 
     @MainActor @objc func newWindowForTab(_ sender: Any?) {
         Self.requestNewTab()
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    /// Not during an operation: AppKit also counts alerts, so with no other window on screen
+    /// dismissing the question below made it quit — that is, ask — a second time, and "Finish,
+    /// Then Quit" was forgotten. Closing the last main window asks by itself (windowShouldClose).
+    @MainActor
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        !OperationCenter.shared.isBusy
+    }
+
+    /// Quitting in the middle of a copy used to cut it off without a word, leaving an
+    /// unfinished file. Closing the last window comes here too (windowShouldClose).
+    @MainActor
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let center = OperationCenter.shared
+        center.forgetIdleHandlers()   // ⌘Q again while "Finish, Then Quit" is waiting: ask anew
+        guard center.isBusy else { return .terminateNow }
+        let titles = center.running.map(\.title)
+        let alert = NSAlert()
+        alert.messageText = titles.count == 1 ? "An operation is still running." : "\(titles.count) operations are still running."
+        alert.informativeText = titles.prefix(5).joined(separator: "\n") + (titles.count > 5 ? "\n…" : "")
+            + "\n\nIf you stop now, unfinished copies are removed; what is already done stays."
+        alert.addButton(withTitle: "Finish, Then Quit")
+        alert.addButton(withTitle: "Stop and Quit")
+        alert.addButton(withTitle: "Cancel")
+        let answer = alert.runModal()
+        // Everything may have finished while the question was on screen.
+        guard center.isBusy else { return answer == .alertThirdButtonReturn ? .terminateCancel : .terminateNow }
+        switch answer {
+        case .alertFirstButtonReturn:
+            // The app stays usable meanwhile, so it isn't .terminateLater (that runs a modal loop).
+            center.resumeAll()
+            center.whenIdle { NSApp.terminate(nil) }
+            return .terminateCancel
+        case .alertSecondButtonReturn:
+            center.cancelAll()
+            center.whenIdle { NSApp.reply(toApplicationShouldTerminate: true) }
+            return .terminateLater
+        default:
+            return .terminateCancel
+        }
+    }
 
     /// macOS 14+ asks the delegate about this and logs a warning if there's no answer.
     /// The app saves its window state itself (WindowStateStore) and puts nothing into
@@ -91,7 +131,14 @@ struct QuickLookKeyCatcher: NSViewRepresentable {
 struct PendingConflict: Identifiable {
     let id = UUID()
     let item: FileItem
+    /// What's already there; nil if it can't be read.
+    let existing: FileItem?
     let destination: URL
+    let mode: TransferMode
+    /// Both are plain folders that can be combined.
+    let canMerge: Bool
+    /// Conflicts of the same kind (canMerge) still to be asked about after this one.
+    let remaining: Int
 }
 
 /// A permanent delete awaiting confirmation — unlike "Move to Trash", it can't
@@ -100,6 +147,8 @@ struct PendingPermanentDelete: Identifiable {
     let id = UUID()
     let items: [FileItem]
     let pane: PaneViewModel
+    /// Asked for Move to Trash, but the volume has none.
+    var hasNoTrash = false
 }
 
 /// A batch-rename request handed to the sheet. Holds the pane itself, because after
@@ -187,26 +236,10 @@ final class AppState: ObservableObject {
     @Published var archiveExtractionPassword = ""
     private let archiveService = ArchiveService()
 
-    /// Active operations for the HUD overlay (see OperationsOverlay in
-    /// ContentView).
-    @Published var activeOperations: [OperationProgress] = []
-
-    @discardableResult
-    private func beginOperation(_ title: String, snapshot: OperationSnapshot? = nil) -> OperationProgress {
-        let op = OperationProgress(title: title, snapshot: snapshot)
-        // Shown after a moment: trashing a file or an APFS clone is over sooner than that,
-        // and a panel flashing up on every ⌘⌫ would only distract.
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            guard let self, !op.isFinished else { return }
-            self.activeOperations.append(op)
-        }
-        return op
-    }
-
-    private func endOperation(_ op: OperationProgress) {
-        op.isFinished = true
-        activeOperations.removeAll { $0.id == op.id }
+    /// Operations are app-wide (OperationCenter), not the window's: a copy outlives the tab it
+    /// was started from.
+    private func beginOperation(_ title: String, snapshot: OperationSnapshot? = nil, isInterruptible: Bool = true) -> OperationProgress {
+        OperationCenter.shared.begin(title, snapshot: snapshot, isInterruptible: isInterruptible)
     }
 
     /// The clipboard is app-wide (FileClipboard), not one per window and tab: an AppState
@@ -223,27 +256,29 @@ final class AppState: ObservableObject {
     /// The undo stack lives in UndoHistory (Models/UndoHistory.swift) — together with
     /// the check that entries still apply to the current state of the disk. It's app-wide
     /// and persisted (UndoHistoryStore): every window and tab works on the same history,
-    /// and it survives a relaunch. Mutations through this property write it back.
-    private var history: UndoHistory {
-        get { UndoHistoryStore.shared.history }
-        set { UndoHistoryStore.shared.history = newValue }
+    /// and it survives a relaunch.
+    var canUndo: Bool { UndoHistoryStore.shared.canUndo }
+    var canRedo: Bool { UndoHistoryStore.shared.canRedo }
+    /// Titles for the menu items: "Undo Rename" instead of a faceless "Undo".
+    var undoLabel: String? { UndoHistoryStore.shared.history.undoLabel }
+    var redoLabel: String? { UndoHistoryStore.shared.history.redoLabel }
+
+    /// A transfer waiting for answers about taken names.
+    private struct ConflictSession {
+        let items: [FileItem]
+        let destination: URL
+        let mode: TransferMode
+        /// Still to be asked about, first one on screen.
+        var conflicts: [PendingConflict]
+        var resolutions: [FileItem.ID: ConflictAction] = [:]
+        /// "Do the same for the rest", separately for folders (true) and everything else.
+        var forAll: [Bool: ConflictChoice] = [:]
+        let completion: () -> Void
     }
 
-    var canUndo: Bool { history.canUndo }
-    var canRedo: Bool { history.canRedo }
-    /// Titles for the menu items: "Undo Rename" instead of a faceless "Undo".
-    var undoLabel: String? { history.undoLabel }
-    var redoLabel: String? { history.redoLabel }
-
-    // State of the current series of name-conflict dialogs (there may be several in a
-    // row).
-    private var conflictQueue: [FileItem] = []
-    private var conflictDestination = URL(fileURLWithPath: "/")
-    private var conflictMode: TransferMode = .copy
-    private var conflictResolutions: [FileItem.ID: ConflictAction] = [:]
-    private var conflictRemaining: [FileItem] = []
-    private var conflictApplyToAll: ConflictAction?
-    private var conflictCompletion: (() -> Void)?
+    /// First come, first served: a second transfer started while a dialog is open waits its
+    /// turn (it used to overwrite the state of the first).
+    private var conflictSessions: [ConflictSession] = []
 
     /// The window this AppState belongs to. Set in MarliaWindowController; the (AppKit)
     /// main menu uses it to find the active window's state — see
@@ -468,15 +503,18 @@ final class AppState: ObservableObject {
     func applyBatchRename(_ plan: [(url: URL, newName: String)], in pane: PaneViewModel) {
         pendingBatchRename = nil
         guard !plan.isEmpty else { return }
-        ops.batchRename(plan) { [weak self] performed in
+        let op = beginOperation("Renaming \(plan.count) items", isInterruptible: false)
+        ops.batchRename(plan) { performed in
+            OperationCenter.shared.end(op)
             guard !performed.isEmpty else { return }
-            self?.record(.batchRename(pairs: performed))
+            Self.record(.batchRename(pairs: performed))
             // The selection moves to the new names: losing fifty just-renamed files from
             // the selection would mean hunting for them again by eye.
             pane.reload()
-            pane.selection = Set(pane.items.filter { item in
-                performed.contains { $0.to.standardizedFileURL == item.url.standardizedFileURL }
-            }.map(\.id))
+            let renamed = Set(performed.map(\.to.standardizedFileURL))
+            pane.whenLoaded {
+                pane.selection = Set(pane.items.filter { renamed.contains($0.url.standardizedFileURL) }.map(\.id))
+            }
         }
     }
 
@@ -545,8 +583,8 @@ final class AppState: ObservableObject {
         guard !items.isEmpty else { return }
         let op = beginOperation("Duplicating \(items.count == 1 ? items[0].name : "\(items.count) items")", snapshot: OperationSnapshot())
         ops.duplicate(items: items, control: op.control, onProgress: { [weak op] in op?.apply($0) }) { [weak self] pairs in
-            if !pairs.isEmpty { self?.record(.transfer(mode: .copy, pairs: pairs)) }
-            self?.endOperation(op)
+            if !pairs.isEmpty { Self.record(.transfer(mode: .copy, pairs: pairs)) }
+            OperationCenter.shared.end(op)
             pane.reload()
         }
     }
@@ -566,7 +604,7 @@ final class AppState: ObservableObject {
         let label = pending.items.count == 1 ? pending.items[0].name : "\(pending.items.count) items"
         let op = beginOperation("Deleting \(label)", snapshot: OperationSnapshot())
         ops.deletePermanently(items: pending.items, control: op.control, onProgress: { [weak op] in op?.apply($0) }) { [weak self] in
-            self?.endOperation(op)
+            OperationCenter.shared.end(op)
             pending.pane.reload()
         }
     }
@@ -590,8 +628,8 @@ final class AppState: ObservableObject {
             for: pending.pane.currentURL.appendingPathComponent(trimmedName).appendingPathExtension(format.fileExtension)
         )
         let op = beginOperation("Compressing \(pending.items.count == 1 ? pending.items[0].name : "\(pending.items.count) items")")
-        archiveService.createArchive(items: pending.items, destination: destination, format: format, password: password, control: op.control) { [weak self, weak op, weak pane = pending.pane] result in
-            if let op { self?.endOperation(op) }
+        archiveService.createArchive(items: pending.items, destination: destination, format: format, password: password, control: op.control) { [weak pane = pending.pane] result in
+            OperationCenter.shared.end(op)
             if case .failure(let error) = result, !(error is CancellationError) {
                 pane?.errorMessage = error.localizedDescription
             }
@@ -615,8 +653,8 @@ final class AppState: ObservableObject {
                 op?.total = total
                 op?.completed = done
             }
-        ) { [weak self, weak pane, weak op] result in
-            if let op { self?.endOperation(op) }
+        ) { [weak self, weak pane] result in
+            OperationCenter.shared.end(op)
             switch result {
             case .success:
                 pane?.reload()
@@ -668,7 +706,9 @@ final class AppState: ObservableObject {
         // the file you were on is where you land.
         if folder == source.currentURL, target !== source, !selected.isEmpty {
             let names = Set(selected.map(\.name))
-            target.selection = Set(target.items.filter { names.contains($0.name) }.map(\.id))
+            target.whenLoaded {
+                target.selection = Set(target.items.filter { names.contains($0.name) }.map(\.id))
+            }
         }
     }
 
@@ -690,11 +730,13 @@ final class AppState: ObservableObject {
         let name = url.lastPathComponent
         // A symlinked folder must be resolved first (see CLAUDE.md, ENOTDIR).
         pane.navigate(to: url.deletingLastPathComponent().resolvingSymlinksInPath())
-        if !pane.items.contains(where: { $0.name == name }), !pane.showHidden {
-            pane.showHidden = true
-        }
-        if let item = pane.items.first(where: { $0.name == name }) {
-            pane.selection = [item.id]
+        pane.whenLoaded {
+            if !pane.items.contains(where: { $0.name == name }), !pane.showHidden {
+                pane.showHidden = true   // reloads
+            }
+            pane.whenLoaded {
+                if let item = pane.items.first(where: { $0.name == name }) { pane.selection = [item.id] }
+            }
         }
         activate(pane === leftPane ? .left : .right)
         window?.makeKeyAndOrderFront(nil)
@@ -727,8 +769,9 @@ final class AppState: ObservableObject {
                 }
             }
             Task { @MainActor [weak self] in
+                control.hadFailures = result.status != 0
+                OperationCenter.shared.end(op)
                 guard let self else { return }
-                self.endOperation(op)
                 if command.refreshAfter {
                     self.leftPane.reload()
                     self.rightPane.reload()
@@ -812,10 +855,20 @@ final class AppState: ObservableObject {
         guard !items.isEmpty else { return }
         let label = items.count == 1 ? items[0].name : "\(items.count) items"
         let op = beginOperation("Moving \(label) to Trash", snapshot: OperationSnapshot())
-        ops.trash(items: items, control: op.control, onProgress: { [weak op] in op?.apply($0) }) { [weak self] pairs in
-            self?.endOperation(op)
-            if !pairs.isEmpty { self?.record(.trash(pairs: pairs)) }
+        ops.trash(items: items, control: op.control, onProgress: { [weak op] in op?.apply($0) }) { [weak self] pairs, failures in
+            OperationCenter.shared.end(op)
+            if !pairs.isEmpty { Self.record(.trash(pairs: pairs)) }
             pane.reload()
+            // No Trash on this volume: offer to delete for good, as Finder does. It used to
+            // fail without a word, and ⌘⌫ on a network share looked broken.
+            let noTrash = failures.filter { FileOperationService.isTrashUnavailable($0.error) }.map(\.item)
+            if !noTrash.isEmpty {
+                self?.pendingPermanentDelete = PendingPermanentDelete(items: noTrash, pane: pane, hasNoTrash: true)
+            }
+            FileOperationService.showErrors(
+                failures.filter { !FileOperationService.isTrashUnavailable($0.error) }
+                    .map { "\($0.item.name): \($0.error.localizedDescription)" },
+                title: "Couldn’t Move to the Trash")
         }
     }
 
@@ -826,8 +879,15 @@ final class AppState: ObservableObject {
         }
         let from = item.url
         let to = from.deletingLastPathComponent().appendingPathComponent(newName)
-        ops.rename(item: item, to: newName) { [weak self] in
-            self?.record(.rename(from: from, to: to))
+        let op = beginOperation("Renaming \(item.name)", isInterruptible: false)
+        ops.rename(item: item, to: newName) { [weak self] error in
+            OperationCenter.shared.end(op)
+            if let error {
+                pane.reload()
+                FileOperationService.showErrors([error.localizedDescription], title: "Couldn’t Rename “\(item.name)”")
+                return
+            }
+            Self.record(.rename(from: from, to: to))
             self?.revealIfHidden(newName, in: pane)
             // In Columns mode an already-open (parent) folder can be renamed — then the
             // pane's currentURL contains the OLD name in its path, and reload() on it
@@ -905,7 +965,7 @@ final class AppState: ObservableObject {
             } else {
                 try Data().write(to: url, options: .withoutOverwriting)
             }
-            record(.createItem(url: url, isDirectory: isDirectory))
+            Self.record(.createItem(url: url, isDirectory: isDirectory))
         } catch where FileOperationService.isPermissionError(error) {
             let folder = FileManager.default.displayName(atPath: pane.currentURL.path)
             let alert = NSAlert()
@@ -980,51 +1040,79 @@ final class AppState: ObservableObject {
             return
         }
 
-        let conflicting = items.filter {
-            let dst = destination.appendingPathComponent($0.name)
-            return dst != $0.url && FileManager.default.fileExists(atPath: dst.path)
-        }
-        guard !conflicting.isEmpty else {
-            performTransfer(items: items, to: destination, mode: mode, resolutions: [:], completion: completion)
-            return
-        }
-
-        conflictQueue = items
-        conflictDestination = destination
-        conflictMode = mode
-        conflictResolutions = [:]
-        conflictApplyToAll = nil
-        conflictCompletion = completion
-        presentNextConflict(Array(conflicting))
-    }
-
-    private func presentNextConflict(_ remaining: [FileItem]) {
-        guard let next = remaining.first else {
-            let items = conflictQueue
-            let destination = conflictDestination
-            let mode = conflictMode
-            let resolutions = conflictResolutions
-            let completion = conflictCompletion
-            performTransfer(items: items, to: destination, mode: mode, resolutions: resolutions) {
-                completion?()
+        // In the background: on a slow disk every one of these lookups can take a while.
+        Task {
+            let conflicts = await Task.detached(priority: .userInitiated) {
+                Self.findConflicts(items: items, destination: destination, mode: mode)
+            }.value
+            guard !conflicts.isEmpty else {
+                self.performTransfer(items: items, to: destination, mode: mode, resolutions: [:], completion: completion)
+                return
             }
-            return
+            self.conflictSessions.append(ConflictSession(
+                items: items, destination: destination, mode: mode, conflicts: conflicts, completion: completion))
+            if self.conflictSessions.count == 1 { self.advanceConflicts() }
         }
-        if let applyAll = conflictApplyToAll {
-            conflictResolutions[next.id] = applyAll
-            presentNextConflict(Array(remaining.dropFirst()))
-            return
-        }
-        conflictRemaining = Array(remaining.dropFirst())
-        activeConflict = PendingConflict(item: next, destination: conflictDestination)
     }
 
-    func resolveConflict(_ action: ConflictAction, applyToAll: Bool) {
-        guard let conflict = activeConflict else { return }
-        conflictResolutions[conflict.item.id] = action
-        if applyToAll { conflictApplyToAll = action }
+    private nonisolated static func findConflicts(items: [FileItem], destination: URL, mode: TransferMode) -> [PendingConflict] {
+        let taken = items.compactMap { item -> (item: FileItem, target: URL, canMerge: Bool)? in
+            let target = destination.appendingPathComponent(item.name)
+            guard target != item.url, FileManager.default.fileExists(atPath: target.path) else { return nil }
+            return (item, target, FileOperationService.canMerge(item.url, into: target))
+        }
+        return taken.enumerated().map { index, entry in
+            PendingConflict(item: entry.item, existing: FileItem(url: entry.target), destination: destination, mode: mode,
+                            canMerge: entry.canMerge,
+                            remaining: taken[(index + 1)...].filter { $0.canMerge == entry.canMerge }.count)
+        }
+    }
+
+    /// Shows the next question, answering by itself what "do the same for the rest" covers;
+    /// with none left, starts the transfer.
+    private func advanceConflicts() {
+        while !conflictSessions.isEmpty {
+            guard let next = conflictSessions[0].conflicts.first else {
+                let session = conflictSessions.removeFirst()
+                performTransfer(items: session.items, to: session.destination, mode: session.mode,
+                                resolutions: session.resolutions, completion: session.completion)
+                continue
+            }
+            guard let choice = conflictSessions[0].forAll[next.canMerge] else {
+                // Straight from one question to the next, never through nil: the sheet then
+                // changes its content instead of closing and opening again.
+                activeConflict = next
+                return
+            }
+            settle(next, choice)
+        }
         activeConflict = nil
-        presentNextConflict(conflictRemaining)
+    }
+
+    private func settle(_ conflict: PendingConflict, _ choice: ConflictChoice) {
+        let action: ConflictAction
+        switch choice {
+        case .skip, .cancel: action = .skip
+        case .replace: action = .replace
+        case .keepBoth: action = .keepBoth
+        case .merge(let policy): action = .merge(policy)
+        case .replaceIfNewer:
+            let existing = conflict.existing?.modified ?? .distantPast
+            action = conflict.item.modified.timeIntervalSince(existing) > FileOperationService.dateTolerance ? .replace : .skip
+        }
+        conflictSessions[0].resolutions[conflict.item.id] = action
+        conflictSessions[0].conflicts.removeFirst()
+    }
+
+    func resolveConflict(_ choice: ConflictChoice, applyToAll: Bool) {
+        guard let conflict = activeConflict, !conflictSessions.isEmpty else { return }
+        if choice == .cancel {
+            conflictSessions.removeFirst()
+        } else {
+            if applyToAll { conflictSessions[0].forAll[conflict.canMerge] = choice }
+            settle(conflict, choice)
+        }
+        advanceConflicts()
     }
 
     private func performTransfer(
@@ -1039,26 +1127,37 @@ final class AppState: ObservableObject {
         let label = items.count == 1 ? items[0].name : "\(items.count) items"
         let op = beginOperation("\(verb) \(label) to \(destination.lastPathComponent)", snapshot: OperationSnapshot())
         ops.transfer(items: items, to: destination, mode: mode, resolutions: resolutions, control: op.control, onProgress: { [weak op] in op?.apply($0) }) { [weak self] pairs in
-            if !pairs.isEmpty { self?.record(.transfer(mode: mode, pairs: pairs)) }
-            self?.endOperation(op)
+            if !pairs.isEmpty { Self.record(.transfer(mode: mode, pairs: pairs)) }
+            OperationCenter.shared.end(op)
             completion()
         }
     }
 
     // MARK: Undo/redo of the last operation (⌘Z / ⇧⌘Z)
 
-    private func record(_ action: UndoableAction) {
-        history.record(action)
+    /// Static: an operation finishing after its tab was closed is recorded all the same.
+    private static func record(_ action: UndoableAction) {
+        UndoHistoryStore.shared.record(action)
     }
 
-    func undoLast() {
-        guard history.undo() != nil else { return }
-        refreshPanesAfterHistoryStep()
-    }
+    func undoLast() { stepHistory(undoing: true) }
+    func redoLast() { stepHistory(undoing: false) }
 
-    func redoLast() {
-        guard history.redo() != nil else { return }
-        refreshPanesAfterHistoryStep()
+    private func stepHistory(undoing: Bool) {
+        let store = UndoHistoryStore.shared
+        guard undoing ? store.canUndo : store.canRedo else { return }
+        let label = (undoing ? store.history.undoLabel : store.history.redoLabel) ?? ""
+        let op = beginOperation("\(undoing ? "Undoing" : "Redoing") \(label)", snapshot: OperationSnapshot())
+        let reporter = OperationReporter(control: op.control) { [weak op] snapshot in
+            Task { @MainActor in op?.apply(snapshot) }
+        }
+        store.step(undoing: undoing, reporter: reporter) { [weak self] step in
+            let failures = step?.failures ?? []
+            op.control.hadFailures = !failures.isEmpty
+            OperationCenter.shared.end(op)
+            self?.refreshPanesAfterHistoryStep()
+            FileOperationService.showErrors(failures, title: undoing ? "Couldn’t Undo Everything" : "Couldn’t Redo Everything")
+        }
     }
 
     /// Both panes, not just the active one: the undone operation may have touched either

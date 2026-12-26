@@ -37,9 +37,9 @@ enum UndoableAction {
 /// Finder, deleted, a volume unmounted. So before every step an entry is trimmed to what
 /// actually exists on disk, and a completely stale one is skipped.
 ///
-/// Without this check ⌘Z would pretend to work: every FileManager call here goes through
-/// `try?`, i.e. a failure silently changes nothing — the stack would advance while nothing
-/// changed on disk.
+/// Steps run on a background queue (UndoHistoryStore.step): undoing a move from another disk
+/// copies everything back, which used to freeze the window. What fails is reported and leaves
+/// the history; what a cancel didn't get to stays on the stack.
 ///
 /// The type deliberately has no UI dependencies: that way it can be compiled with a
 /// scratchpad script and exercised against a real disk (see the verification section in
@@ -77,26 +77,38 @@ struct UndoHistory: Codable {
         redoStack.removeAll()
     }
 
-    /// Undoes the nearest applicable action. Returns what was actually undone, or nil
-    /// if there was nothing applicable (the whole stack turned out to be stale).
+    /// What a step did.
+    struct Step {
+        /// nil if nothing was changed (everything failed, or it was cancelled right away).
+        var performed: UndoableAction?
+        /// What a cancel didn't get to.
+        var remaining: UndoableAction?
+        var failures: [String] = []
+    }
+
+    /// The label of what the next undo/redo would act on is `undoLabel`/`redoLabel`.
+    /// Undoes the nearest applicable action; nil if there was nothing applicable (the whole
+    /// stack turned out to be stale).
     @discardableResult
-    mutating func undo() -> UndoableAction? {
+    mutating func undo(reporter: OperationReporter) -> Step? {
         while let action = undoStack.popLast() {
             guard let applicable = Self.pruned(action, undoing: true) else { continue }
-            Self.applyUndo(applicable)
-            redoStack.append(applicable)
-            return applicable
+            let step = Self.apply(applicable, undoing: true, reporter: reporter)
+            if let performed = step.performed { redoStack.append(performed) }
+            if let remaining = step.remaining { undoStack.append(remaining) }
+            return step
         }
         return nil
     }
 
     @discardableResult
-    mutating func redo() -> UndoableAction? {
+    mutating func redo(reporter: OperationReporter) -> Step? {
         while let action = redoStack.popLast() {
             guard let applicable = Self.pruned(action, undoing: false) else { continue }
-            let performed = Self.applyRedo(applicable)
-            undoStack.append(performed)
-            return performed
+            let step = Self.apply(applicable, undoing: false, reporter: reporter)
+            if let performed = step.performed { undoStack.append(performed) }
+            if let remaining = step.remaining { redoStack.append(remaining) }
+            return step
         }
         return nil
     }
@@ -153,30 +165,131 @@ struct UndoHistory: Codable {
 
     // MARK: Execution
 
-    private static func applyUndo(_ action: UndoableAction) {
-        let manager = FileManager.default
-        switch action {
-        case .transfer(let mode, let pairs):
-            for pair in pairs {
-                switch mode {
-                case .move: try? PlainCopy.moveItem(pair.dst, to: pair.src)
-                case .copy: trashOrRemove(pair.dst)
+    /// Runs `perform` for every pair until a cancel. A failed pair is reported and dropped —
+    /// kept on the stack it would block everything below it.
+    private static func each<Pair>(_ pairs: [Pair], reporter: OperationReporter, name: (Pair) -> String,
+                                   rebuild: ([Pair]) -> UndoableAction,
+                                   perform: (Pair) throws -> Pair) -> Step {
+        var done: [Pair] = []
+        var step = Step()
+        for (index, pair) in pairs.enumerated() {
+            var cancelled = !reporter.checkpoint()
+            if !cancelled {
+                do {
+                    done.append(try perform(pair))
+                } catch is CancellationError {
+                    cancelled = true
+                } catch {
+                    step.failures.append("\(name(pair)): \(error.localizedDescription)")
                 }
             }
+            if cancelled {
+                step.remaining = rebuild(Array(pairs[index...]))
+                break
+            }
+        }
+        if !done.isEmpty { step.performed = rebuild(done) }
+        return step
+    }
+
+    private static func apply(_ action: UndoableAction, undoing: Bool, reporter: OperationReporter) -> Step {
+        let manager = FileManager.default
+        func single(_ name: String, _ perform: () throws -> Void) -> Step {
+            do {
+                try perform()
+                return Step(performed: action)
+            } catch {
+                return Step(failures: ["\(name): \(error.localizedDescription)"])
+            }
+        }
+        measure(action, undoing: undoing, reporter: reporter)
+        guard reporter.checkpoint() else { return Step(remaining: action) }
+
+        switch action {
+        case .transfer(let mode, let pairs):
+            return each(pairs, reporter: reporter, name: { $0.src.lastPathComponent },
+                        rebuild: { .transfer(mode: mode, pairs: $0) }) { pair in
+                switch (mode, undoing) {
+                case (.move, _):
+                    let (from, to) = undoing ? (pair.dst, pair.src) : (pair.src, pair.dst)
+                    // The folder may be gone: merging folders removes the emptied source.
+                    try manager.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try PlainCopy.moveItem(from, to: to, reporter: reporter)
+                case (.copy, true):
+                    reporter.startFile(pair.dst.lastPathComponent)
+                    try trashOrRemove(pair.dst)
+                    reporter.finishFile(size: 0)
+                case (.copy, false):
+                    try PlainCopy.copyItem(pair.src, to: pair.dst, reporter: reporter)
+                }
+                return pair
+            }
         case .trash(let pairs):
-            for pair in pairs { try? manager.moveItem(at: pair.trashed, to: pair.original) }
+            return each(pairs, reporter: reporter, name: { $0.original.lastPathComponent },
+                        rebuild: { .trash(pairs: $0) }) { pair in
+                var pair = pair
+                reporter.startFile(pair.original.lastPathComponent)
+                if undoing {
+                    try manager.moveItem(at: pair.trashed, to: pair.original)
+                } else {
+                    // The Trash hands out a new name inside itself each time; without updating
+                    // the pair, the next undo would look for the file at a stale path.
+                    var resultingURL: NSURL?
+                    try manager.trashItem(at: pair.original, resultingItemURL: &resultingURL)
+                    if let trashed = resultingURL as URL? { pair.trashed = trashed }
+                }
+                reporter.finishFile(size: 0)
+                return pair
+            }
         case .rename(let from, let to):
-            try? manager.moveItem(at: to, to: from)
+            return single(from.lastPathComponent) {
+                try undoing ? manager.moveItem(at: to, to: from) : manager.moveItem(at: from, to: to)
+            }
         case .batchRename(let pairs):
             // Through the two-phase rename: undoing a batch rename contains exactly the
             // same name swaps as the rename itself, and a naive one-by-one pass would
             // overwrite files in exactly the same way.
-            FileOperationService.performBatchRename(
-                pairs.map { (url: $0.to, newName: $0.from.lastPathComponent) }
-            )
-        case .createItem(let url, _):
-            trashOrRemove(url)
+            let result = FileOperationService.performBatchRename(pairs.map {
+                undoing ? (url: $0.to, newName: $0.from.lastPathComponent) : (url: $0.from, newName: $0.to.lastPathComponent)
+            })
+            // performBatchRename reports what it did as from → to of this very pass.
+            let done = result.performed.map { undoing ? (from: $0.to, to: $0.from) : $0 }
+            return Step(performed: done.isEmpty ? nil : .batchRename(pairs: done), failures: result.errors)
+        case .createItem(let url, let isDirectory):
+            return single(url.lastPathComponent) {
+                if undoing {
+                    try trashOrRemove(url)
+                } else if isDirectory {
+                    try manager.createDirectory(at: url, withIntermediateDirectories: false)
+                } else {
+                    try Data().write(to: url, options: .withoutOverwriting)
+                }
+            }
         }
+    }
+
+    /// Totals for the progress bar: real sizes where data will be copied, otherwise one step
+    /// per item.
+    private static func measure(_ action: UndoableAction, undoing: Bool, reporter: OperationReporter) {
+        reporter.setPhase(.preparing)
+        switch action {
+        case .transfer(let mode, let pairs):
+            for pair in pairs {
+                let source = undoing ? pair.dst : pair.src
+                let target = undoing ? pair.src : pair.dst
+                let copiesData = mode == .copy ? !undoing : !PlainCopy.sameVolume(source, target.deletingLastPathComponent())
+                if copiesData {
+                    guard TreeOperations.measure(source, reporter: reporter) != nil else { return }
+                } else {
+                    reporter.addToTotal(files: 1, bytes: 0)
+                }
+            }
+        case .trash(let pairs):
+            reporter.addToTotal(files: pairs.count, bytes: 0)
+        case .rename, .batchRename, .createItem:
+            break
+        }
+        reporter.setPhase(.running)
     }
 
     /// Undoing a copy or a creation removes something — to the Trash, as Finder does, not
@@ -184,50 +297,12 @@ struct UndoHistory: Codable {
     /// name may hold an unrelated file; going through the Trash keeps even that case
     /// recoverable. Volumes without a Trash (network shares, some flash drives) fall back to
     /// a plain delete.
-    private static func trashOrRemove(_ url: URL) {
+    private static func trashOrRemove(_ url: URL) throws {
         do {
             try FileManager.default.trashItem(at: url, resultingItemURL: nil)
         } catch {
-            try? FileManager.default.removeItem(at: url)
+            try FileManager.default.removeItem(at: url)
         }
-    }
-
-    /// Returns the action in the form it should be pushed back onto the undo
-    /// stack: for the Trash, redo changes the paths inside it.
-    private static func applyRedo(_ action: UndoableAction) -> UndoableAction {
-        let manager = FileManager.default
-        switch action {
-        case .transfer(let mode, let pairs):
-            for pair in pairs {
-                switch mode {
-                case .move: try? PlainCopy.moveItem(pair.src, to: pair.dst)
-                case .copy: try? PlainCopy.copyItem(pair.src, to: pair.dst)
-                }
-            }
-        case .trash(var pairs):
-            for index in pairs.indices {
-                var resultingURL: NSURL?
-                try? manager.trashItem(at: pairs[index].original, resultingItemURL: &resultingURL)
-                if let trashed = resultingURL as URL? { pairs[index].trashed = trashed }
-            }
-            // The Trash hands out a new name inside itself each time; without
-            // updating the pairs, the next undo would look for the file at a
-            // stale path.
-            return .trash(pairs: pairs)
-        case .rename(let from, let to):
-            try? manager.moveItem(at: from, to: to)
-        case .batchRename(let pairs):
-            FileOperationService.performBatchRename(
-                pairs.map { (url: $0.from, newName: $0.to.lastPathComponent) }
-            )
-        case .createItem(let url, let isDirectory):
-            if isDirectory {
-                try? manager.createDirectory(at: url, withIntermediateDirectories: false)
-            } else {
-                manager.createFile(atPath: url.path, contents: nil)
-            }
-        }
-        return action
     }
 }
 
@@ -308,6 +383,42 @@ final class UndoHistoryStore {
         } else {
             history = UndoHistory()
         }
+    }
+
+    /// A step is running. New operations finishing meanwhile wait in `recordedMeanwhile`: the
+    /// step works on a copy of the stacks and would otherwise overwrite them.
+    private var isStepping = false
+    private var recordedMeanwhile: [UndoableAction] = []
+
+    func record(_ action: UndoableAction) {
+        if isStepping { recordedMeanwhile.append(action) } else { history.record(action) }
+    }
+
+    var canUndo: Bool { !isStepping && history.canUndo }
+    var canRedo: Bool { !isStepping && history.canRedo }
+
+    /// Undoes or redoes one step in the background. `completion` (main thread) gets nil if
+    /// there was nothing to do. Returns false if another step is still running.
+    @discardableResult
+    func step(undoing: Bool, reporter: OperationReporter, completion: @escaping @MainActor (UndoHistory.Step?) -> Void) -> Bool {
+        guard !isStepping, undoing ? history.canUndo : history.canRedo else { return false }
+        isStepping = true
+        let before = history
+        DiskOperationQueue.shared.addOperation {
+            var working = before
+            let step = undoing ? working.undo(reporter: reporter) : working.redo(reporter: reporter)
+            reporter.finish()
+            let after = working
+            Task { @MainActor in
+                self.isStepping = false
+                self.history = after
+                let recorded = self.recordedMeanwhile
+                self.recordedMeanwhile = []
+                recorded.forEach { self.history.record($0) }
+                completion(step)
+            }
+        }
+        return true
     }
 
     private func save() {

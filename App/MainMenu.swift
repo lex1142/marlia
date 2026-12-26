@@ -133,6 +133,7 @@ final class MainMenuController: NSObject, NSMenuDelegate {
     private func appMenu() -> NSMenu {
         let menu = NSMenu()
         menu.addItem(standard("About Marlia", #selector(NSApplication.orderFrontStandardAboutPanel(_:))))
+        menu.addItem(ClosureMenuItem(title: "Check for Updates…") { UpdateChecker.shared.check(userInitiated: true) })
         menu.addItem(.separator())
         // ⌘, is a system convention, so the item isn't rebindable (see reserved in
         // ShortcutStore) and is built by hand rather than from the command

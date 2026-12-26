@@ -213,6 +213,7 @@ struct DiskImageInstallView: View {
         }
         status[app] = .copying
         let shouldReplace = replace
+        let op = OperationCenter.shared.begin("Installing \(app.lastPathComponent)", isInterruptible: false)
         DiskOperationQueue.shared.addOperation {
             var failure: String?
             do {
@@ -224,7 +225,11 @@ struct DiskImageInstallView: View {
                 failure = error.localizedDescription
             }
             let outcome: Status = failure.map { .failed($0) } ?? .installed
-            Task { @MainActor in status[app] = outcome }
+            op.control.hadFailures = failure != nil
+            Task { @MainActor in
+                OperationCenter.shared.end(op)
+                status[app] = outcome
+            }
         }
     }
 
@@ -275,7 +280,7 @@ struct DiskImageInstallView: View {
                 let alert = NSAlert()
                 alert.messageText = "Couldn’t eject “\(FileManager.default.displayName(atPath: volume.path))”"
                 alert.informativeText = message
-                alert.runModal()
+                OperationCenter.shared.report(alert)
             }
         }
     }

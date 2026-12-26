@@ -51,7 +51,7 @@ struct PanesRootView: View {
         paneContent
             .background(QuickLookKeyCatcher(appState: appState))
             .overlay(alignment: .bottomTrailing) {
-                if !appState.activeOperations.isEmpty { operationsOverlay }
+                OperationsOverlay()
             }
             .sheet(item: $appState.pendingBatchRename) { pending in
                 BatchRenameView(
@@ -88,7 +88,7 @@ struct PanesRootView: View {
                 let names = pending.items.map(\.name).joined(separator: ", ")
                 return Alert(
                     title: Text(pending.items.count == 1 ? "Delete “\(pending.items[0].name)” Immediately?" : "Delete \(pending.items.count) Items Immediately?"),
-                    message: Text("\(names)\n\nThis item will be deleted immediately. You can't undo this action."),
+                    message: Text("\(names)\n\n\(pending.hasNoTrash ? "This disk has no Trash. " : "")\(pending.items.count == 1 ? "This item" : "These items") will be deleted immediately. You can't undo this action."),
                     primaryButton: .destructive(Text("Delete")) { appState.confirmPermanentDelete() },
                     secondaryButton: .cancel { appState.pendingPermanentDelete = nil }
                 )
@@ -149,16 +149,6 @@ struct PanesRootView: View {
             } message: {
                 Text(workspace.duplicateAlertMessage ?? "")
             }
-    }
-
-    /// The HUD in the window corner listing active operations (copy/move/archives).
-    private var operationsOverlay: some View {
-        VStack(alignment: .trailing, spacing: 8) {
-            ForEach(appState.activeOperations) { op in
-                OperationProgressRow(op: op)
-            }
-        }
-        .padding(14)
     }
 
     private var paneContent: some View {

@@ -50,24 +50,32 @@ enum PlainCopy {
 
     /// `FileManager.copyItem`, but twin-free when the destination's volume needs it. For
     /// callers outside the queued transfer (undo/redo), which work with bare paths.
-    static func copyItem(_ source: URL, to destination: URL) throws {
-        if volumeStoresExtendedAttributes(destination.deletingLastPathComponent()) {
-            try FileManager.default.copyItem(at: source, to: destination)
+    ///
+    /// With a `reporter` the copy has progress, pause and cancel inside it (TreeOperations);
+    /// without one it's a plain FileManager copy.
+    static func copyItem(_ source: URL, to destination: URL, reporter: OperationReporter? = nil) throws {
+        let copier: ((URL, URL) throws -> Void)? = reporter.map { reporter in
+            { try TreeOperations.copy($0, to: $1, reporter: reporter) }
+        }
+        if !volumeStoresExtendedAttributes(destination.deletingLastPathComponent()) {
+            try copy(source, to: destination, using: copier)
+        } else if let copier {
+            try copier(source, destination)
         } else {
-            try copy(source, to: destination)
+            try FileManager.default.copyItem(at: source, to: destination)
         }
     }
 
-    /// `FileManager.moveItem`, but a move onto a FAT/exFAT volume from another volume is done
-    /// as a twin-free copy plus a delete (the original goes only once the copy succeeded).
-    /// Within one volume it stays a rename, which writes no file data.
-    static func moveItem(_ source: URL, to destination: URL) throws {
-        let folder = destination.deletingLastPathComponent()
-        if !volumeStoresExtendedAttributes(folder), !sameVolume(source, folder) {
-            try copy(source, to: destination)
-            try FileManager.default.removeItem(at: source)
-        } else {
+    /// Within one volume a rename, which writes no file data. Between volumes a copy plus a
+    /// delete: the original goes only once the copy has succeeded.
+    static func moveItem(_ source: URL, to destination: URL, reporter: OperationReporter) throws {
+        if sameVolume(source, destination.deletingLastPathComponent()) {
+            reporter.startFile(source.lastPathComponent)
             try FileManager.default.moveItem(at: source, to: destination)
+            reporter.finishFile(size: 0)
+        } else {
+            try copyItem(source, to: destination, reporter: reporter)
+            try FileManager.default.removeItem(at: source)
         }
     }
 

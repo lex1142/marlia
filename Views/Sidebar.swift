@@ -347,7 +347,7 @@ struct SidebarView: View {
                     let alert = NSAlert()
                     alert.messageText = "Couldn’t eject “\(FileManager.default.displayName(atPath: url.path))”"
                     alert.informativeText = message
-                    alert.runModal()
+                    OperationCenter.shared.report(alert)
                 } else if NetworkMountService.isManagedMount(url) {
                     try? FileManager.default.removeItem(at: url)
                 }

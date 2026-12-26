@@ -76,7 +76,11 @@ final class FolderSyncModel: ObservableObject {
     func run() {
         let work = pending
         guard !work.isEmpty, !isRunning else { return }
-        let control = OperationControl()
+        // In the shared list too: progress stays visible after this window is closed, and
+        // quitting asks first.
+        let op = OperationCenter.shared.begin("Synchronizing \(left.lastPathComponent) and \(right.lastPathComponent)")
+        op.total = work.count
+        let control = op.control
         runControl = control
         isRunning = true
         done = 0
@@ -89,10 +93,12 @@ final class FolderSyncModel: ObservableObject {
                                               isCancelled: { control.isCancelled },
                                               waitIfPaused: { control.waitWhilePaused() },
                                               progress: { count in
-                                                  Task { @MainActor [weak self] in self?.done = count }
+                                                  Task { @MainActor [weak self] in op.completed = count; self?.done = count }
                                               })
             let stopped = control.isCancelled
+            control.hadFailures = !failures.isEmpty
             Task { @MainActor [weak self] in
+                OperationCenter.shared.end(op)
                 guard let self else { return }
                 self.isRunning = false
                 self.failures = failures

@@ -57,6 +57,14 @@ final class MarliaWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    /// The last window takes the app with it. With operations running, ask before it's gone:
+    /// afterwards there would be nothing left to show their progress in.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard OperationCenter.shared.isBusy, AppWindowManager.shared.isLastMain(self) else { return true }
+        NSApp.terminate(nil)
+        return false
+    }
+
     func windowWillClose(_ notification: Notification) {
         AppWindowManager.shared.rememberClosed(appState.snapshotWindowState())
         AppWindowManager.shared.removeMain(self)
@@ -349,6 +357,10 @@ final class AppWindowManager {
         if let host, let win = controller.window { host.addTabbedWindow(win, ordered: .above) }
         controller.window?.makeKeyAndOrderFront(nil)
         DispatchQueue.main.async { controller.appState.focusActivePane() }
+    }
+
+    func isLastMain(_ controller: MarliaWindowController) -> Bool {
+        mainControllers.count == 1 && mainControllers[0] === controller
     }
 
     func removeMain(_ controller: MarliaWindowController) {
