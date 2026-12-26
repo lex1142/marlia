@@ -359,10 +359,32 @@ verified with a scratchpad script that the observer fires on every appearance ch
 their own queues; every copy/move/duplicate/trash/rename and every archive create/extract/list is
 submitted to `DiskOperationQueue.shared`, an `OperationQueue` capped at `maxConcurrentOperationCount
 = 3` app-wide. Pause/cancel for a single operation goes through `OperationControl` (a plain
-thread-safe token, not tied to the queue): for in-process loops (copy/move) it's a blocking wait
-checked between items; for archive operations (external `zip`/`unzip`/`tar` processes) it's
+thread-safe token, not tied to the queue): for in-process work (copy/move/delete) it's a blocking wait
+checked between items and inside the copy callback; for archive operations (external `zip`/`unzip`/`tar` processes) it's
 `SIGSTOP`/`SIGCONT`/`terminate()` — note cancel-while-paused must `SIGCONT` before `terminate()`, or
 the signal just queues against a stopped process and nothing happens.
+
+**Progress counts bytes and files inside the items** (`Services/TreeOperations.swift`,
+`Models/OperationMeter.swift`, both Foundation only and testable from a script). It used to count
+top-level items, so one 50 GB folder sat at "0 of 1" until the end. Now the trees are measured first
+(`fts`, ~0.03 s for 20k files), then `copyfile(3)` reports every entry and every megabyte through its
+callback, where pause and cancel also take effect. `OperationReporter` (worker thread) publishes at most
+10 snapshots a second. A file weighs its bytes plus 256 KB, so many tiny files still move the bar. A
+rename within a volume and trashing count as one step per item. The HUD row appears after 0.3 s, so quick
+operations don't flash it. Measured facts behind the copy code:
+- Recursive `COPYFILE_CLONE` fails (EACCES) for everything inside a folder without write permission,
+  and still does combined with `COPYFILE_ALL`. So the copy is a plain recursive one and the callback calls
+  `clonefile` per file, returning `COPYFILE_SKIP` (no FINISH follows, the file is counted there).
+- copyfile creates symlinks at the very end, after folders got their dates and permissions: that resets
+  the dates and fails in read-only folders. `copyLinks` creates them just before each folder's cleanup.
+- Stopping mid-file means unfinished copies must be removed, including ones that already carry `uchg` or
+  "everyone deny delete" (`discard`), and that a replaced file must come back (`replacing`): the old
+  item used to be trashed first and would have been lost from its place by a cancel.
+- `removefile(3)` isn't importable from Swift, hence the `fts` walk in `remove`.
+
+The result was compared with `FileManager.copyItem` in a harness (data, modes, flags, dates, xattrs, ACLs,
+blocks used; clone, another APFS volume, exFAT). If you touch the flags, compare again. Beware when writing
+such a harness: `chmod -N` on a fifo blocks forever. SMB wasn't tested.
 
 **Workspaces are real directories full of symlinks**, not an abstract list. `WorkspaceStore` manages
 folders under `~/Library/Application Support/Marlia/Workspaces/`; "adding" a file creates a symlink
@@ -787,7 +809,5 @@ sidebar). Largest Files does it this way.
 - List view drag-selecting rows over empty space highlights rows but draws no rubber-band rectangle —
   that's stock `NSTableView` behavior and Finder's own List view does the same (verified against both
   a minimal `NSTableView` repro and Finder). The drawn rectangle exists only in Icons view.
-- Pause on copy/move/duplicate stops *between* files, not mid-file — `FileManager.copyItem` copies a
-  single file atomically with no progress hook to interrupt.
 - SMB connections don't save the password to Keychain (re-prompts every connect); an unreachable
   server times out after ~60s, matching Finder's own behavior.

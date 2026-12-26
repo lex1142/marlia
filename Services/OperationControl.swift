@@ -6,8 +6,9 @@ import Foundation
 /// lock rather than an actor.
 ///
 /// Two different pause mechanisms under the hood:
-/// - for copy/move/duplicate (our own loop over items in this process) — a blocking
-///   wait on an NSCondition between items (waitWhilePaused());
+/// - for copy/move/duplicate/delete (work in this process) — a blocking wait on an
+///   NSCondition (waitWhilePaused()), between items and inside the copyfile
+///   callback, i.e. also in the middle of a file (OperationReporter.checkpoint());
 /// - for archives (an external zip/unzip/tar process) — the pause/resume handlers send
 ///   SIGSTOP/SIGCONT to the process itself, and cancel calls terminate(); they're
 ///   installed via setPauseHandlers/setCancelHandler right after the process starts.
@@ -56,7 +57,7 @@ final class OperationControl {
         handler?()
     }
 
-    /// For copy/move/duplicate: called between items; blocks the background thread
+    /// For work in this process: blocks the background thread
     /// while paused and returns immediately on cancel.
     func waitWhilePaused() {
         condition.lock()

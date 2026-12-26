@@ -58,6 +58,7 @@ struct HelpView: View {
                     bullet("Rename: click the name of an already-selected item (Return/double-click opens files and enters folders instead).")
                     bullet("Drag and drop files between panes, tabs, separate windows, and Finder.")
                     bullet("If a name already exists at the destination, a dialog offers Replace, Skip, or Keep Both, with an “apply to all” option for batches.")
+                    bullet("Longer operations show their progress in the window's corner: size and files done, speed, and time left. Pause and Cancel work in the middle of a file; a cancelled copy leaves nothing unfinished behind, and a file it was replacing stays.")
                     bullet("Copying to a FAT/exFAT flash drive or camera card doesn’t leave hidden “._” files next to your files (apps and installers keep theirs, so Gatekeeper still checks them).")
                     bullet("⌥⌘S — Calculate Folder Sizes: sizes the selected folders, or all of them, shown in the Size column with a bar for each item's share.")
                     bullet("⌥⌘L — Largest Files: the biggest files anywhere under the current folder; Return or double-click shows one in the pane.")

@@ -192,13 +192,20 @@ final class AppState: ObservableObject {
     @Published var activeOperations: [OperationProgress] = []
 
     @discardableResult
-    private func beginOperation(_ title: String, total: Int = 0) -> OperationProgress {
-        let op = OperationProgress(title: title, total: total)
-        activeOperations.append(op)
+    private func beginOperation(_ title: String, snapshot: OperationSnapshot? = nil) -> OperationProgress {
+        let op = OperationProgress(title: title, snapshot: snapshot)
+        // Shown after a moment: trashing a file or an APFS clone is over sooner than that,
+        // and a panel flashing up on every ⌘⌫ would only distract.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard let self, !op.isFinished else { return }
+            self.activeOperations.append(op)
+        }
         return op
     }
 
     private func endOperation(_ op: OperationProgress) {
+        op.isFinished = true
         activeOperations.removeAll { $0.id == op.id }
     }
 
@@ -536,8 +543,8 @@ final class AppState: ObservableObject {
 
     func duplicate(items: [FileItem], in pane: PaneViewModel) {
         guard !items.isEmpty else { return }
-        let op = beginOperation("Duplicating \(items.count == 1 ? items[0].name : "\(items.count) items")", total: items.count)
-        ops.duplicate(items: items, control: op.control, onProgress: { [weak op] done in op?.completed = done }) { [weak self] pairs in
+        let op = beginOperation("Duplicating \(items.count == 1 ? items[0].name : "\(items.count) items")", snapshot: OperationSnapshot())
+        ops.duplicate(items: items, control: op.control, onProgress: { [weak op] in op?.apply($0) }) { [weak self] pairs in
             if !pairs.isEmpty { self?.record(.transfer(mode: .copy, pairs: pairs)) }
             self?.endOperation(op)
             pane.reload()
@@ -556,7 +563,10 @@ final class AppState: ObservableObject {
     func confirmPermanentDelete() {
         guard let pending = pendingPermanentDelete else { return }
         pendingPermanentDelete = nil
-        ops.deletePermanently(items: pending.items) {
+        let label = pending.items.count == 1 ? pending.items[0].name : "\(pending.items.count) items"
+        let op = beginOperation("Deleting \(label)", snapshot: OperationSnapshot())
+        ops.deletePermanently(items: pending.items, control: op.control, onProgress: { [weak op] in op?.apply($0) }) { [weak self] in
+            self?.endOperation(op)
             pending.pane.reload()
         }
     }
@@ -799,7 +809,11 @@ final class AppState: ObservableObject {
     func trashSelection() { trash(items: activePane.selectedItems, from: activePane) }
 
     func trash(items: [FileItem], from pane: PaneViewModel) {
-        ops.trash(items: items) { [weak self] pairs in
+        guard !items.isEmpty else { return }
+        let label = items.count == 1 ? items[0].name : "\(items.count) items"
+        let op = beginOperation("Moving \(label) to Trash", snapshot: OperationSnapshot())
+        ops.trash(items: items, control: op.control, onProgress: { [weak op] in op?.apply($0) }) { [weak self] pairs in
+            self?.endOperation(op)
             if !pairs.isEmpty { self?.record(.trash(pairs: pairs)) }
             pane.reload()
         }
@@ -1023,10 +1037,8 @@ final class AppState: ObservableObject {
         guard !items.isEmpty else { completion(); return }
         let verb = mode == .copy ? "Copying" : "Moving"
         let label = items.count == 1 ? items[0].name : "\(items.count) items"
-        let op = beginOperation("\(verb) \(label) to \(destination.lastPathComponent)", total: items.count)
-        ops.transfer(items: items, to: destination, mode: mode, resolutions: resolutions, control: op.control, onProgress: { [weak op] done in
-            op?.completed = done
-        }) { [weak self] pairs in
+        let op = beginOperation("\(verb) \(label) to \(destination.lastPathComponent)", snapshot: OperationSnapshot())
+        ops.transfer(items: items, to: destination, mode: mode, resolutions: resolutions, control: op.control, onProgress: { [weak op] in op?.apply($0) }) { [weak self] pairs in
             if !pairs.isEmpty { self?.record(.transfer(mode: mode, pairs: pairs)) }
             self?.endOperation(op)
             completion()

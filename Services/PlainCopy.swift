@@ -74,7 +74,10 @@ enum PlainCopy {
     /// Copies `source` (file, folder or package) to `destination`, which must not exist yet —
     /// if it does, nothing is touched and EEXIST is thrown. On failure whatever was partly
     /// written at `destination` is removed (it didn't exist before, so it's ours).
-    static func copy(_ source: URL, to destination: URL) throws {
+    ///
+    /// `copier` does the copying itself (TreeOperations.copy, for progress) and must keep the
+    /// same promise about cleaning up after a failure.
+    static func copy(_ source: URL, to destination: URL, using copier: ((URL, URL) throws -> Void)? = nil) throws {
         let fm = FileManager.default
         // fileExists follows symlinks, so a dangling link at the destination is checked
         // separately: it's still something we must not delete.
@@ -82,11 +85,15 @@ enum PlainCopy {
             || (try? fm.destinationOfSymbolicLink(atPath: destination.path)) != nil {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(EEXIST), userInfo: [NSFilePathErrorKey: destination.path])
         }
-        do {
-            try fm.copyItem(at: source, to: destination)
-        } catch {
-            try? fm.removeItem(at: destination)
-            throw error
+        if let copier {
+            try copier(source, destination)
+        } else {
+            do {
+                try fm.copyItem(at: source, to: destination)
+            } catch {
+                try? fm.removeItem(at: destination)
+                throw error
+            }
         }
         removeTwins(copied: destination, source: source)
     }

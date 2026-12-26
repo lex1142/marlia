@@ -9,11 +9,46 @@ enum ConflictAction { case replace, skip, keepBoth }
 
 /// Performs copy/move/delete in the background — on the app-wide DiskOperationQueue
 /// (see its comment), so concurrent operations from different windows/tabs don't
-/// flood the disk with unbounded simultaneous tasks. transfer/duplicate take an
-/// OperationControl for pause/cancel between items (see its comment) — the
-/// granularity is "between files", not mid-file: FileManager.copyItem copies a file
-/// atomically, with no access to progress within a single file.
+/// flood the disk with unbounded simultaneous tasks. Operations shown in the HUD take an
+/// OperationControl (pause/cancel, effective in the middle of a file: see TreeOperations)
+/// and report OperationSnapshots: files and bytes inside the items, not just the items.
 final class FileOperationService {
+
+    typealias ProgressHandler = @MainActor (OperationSnapshot) -> Void
+
+    private static func makeReporter(_ control: OperationControl, _ onProgress: @escaping ProgressHandler) -> OperationReporter {
+        OperationReporter(control: control) { snapshot in
+            Task { @MainActor in onProgress(snapshot) }
+        }
+    }
+
+    /// Measures every item for which `needsWalk` is true; the others (a rename within a
+    /// volume, however big the folder) count as one step each. Returns running totals: entry
+    /// i is what must be done once items 0...i are. nil when cancelled.
+    private static func measure(_ items: [FileItem], reporter: OperationReporter, countsBytes: Bool = true,
+                                isSkipped: (FileItem) -> Bool = { _ in false },
+                                needsWalk: (FileItem) -> Bool) -> [(files: Int, bytes: Int64)]? {
+        reporter.setPhase(.preparing)
+        var totals: [(files: Int, bytes: Int64)] = []
+        var files = 0
+        var bytes: Int64 = 0
+        for item in items {
+            guard reporter.checkpoint() else { return nil }
+            if isSkipped(item) {
+                // Nothing to do, nothing to count.
+            } else if needsWalk(item) {
+                guard let size = TreeOperations.measure(item.url, countsBytes: countsBytes, reporter: reporter) else { return nil }
+                files += size.files
+                bytes += size.bytes
+            } else {
+                files += 1
+                reporter.addToTotal(files: 1, bytes: 0)
+            }
+            totals.append((files, bytes))
+        }
+        reporter.setPhase(.running)
+        return totals
+    }
 
     /// Copies/moves items into destination. `resolutions` holds the decisions for
     /// conflicting names (replace/skip/keepBoth), collected beforehand through the dialog;
@@ -26,23 +61,22 @@ final class FileOperationService {
         mode: TransferMode,
         resolutions: [FileItem.ID: ConflictAction],
         control: OperationControl = OperationControl(),
-        onProgress: @escaping @MainActor (Int) -> Void = { _ in },
+        onProgress: @escaping ProgressHandler = { _ in },
         completion: @escaping @MainActor ([(src: URL, dst: URL)]) -> Void
     ) {
         DiskOperationQueue.shared.addOperation {
             var errors: [String] = []
             var performed: [(src: URL, dst: URL)] = []
+            let reporter = Self.makeReporter(control, onProgress)
+            // FAT/exFAT and similar: copy without leaving `._name` twins (see PlainCopy).
+            let foreignTarget = !PlainCopy.volumeStoresExtendedAttributes(destination)
+            let totals = Self.measure(items, reporter: reporter,
+                                      isSkipped: { resolutions[$0.id] == .skip },
+                                      needsWalk: { mode == .copy || !PlainCopy.sameVolume($0.url, destination) })
             for (index, item) in items.enumerated() {
-                control.waitWhilePaused()
-                if control.isCancelled { break }
-                defer {
-                    let done = index + 1
-                    Task { @MainActor in onProgress(done) }
-                }
+                guard let totals, reporter.checkpoint() else { break }
+                defer { reporter.settle(files: totals[index].files, bytes: totals[index].bytes) }
                 let dst = destination.appendingPathComponent(item.name)
-                // FAT/exFAT and similar: copy without leaving `._name` twins (see PlainCopy).
-                // Checked per item but cheap (one getattrlist on the volume root).
-                let foreignTarget = !PlainCopy.volumeStoresExtendedAttributes(destination)
                 // The target is the item itself — i.e. copying/moving it to where it
                 // already is. For a move there's nothing to do, but copying into its own
                 // folder is a meaningful "make a copy next to it" (file 2.txt), like ⌘D
@@ -64,69 +98,81 @@ final class FileOperationService {
                 }
 
                 var finalDst = dst
+                var replacesExisting = false
                 if isCopyBesideItself {
                     finalDst = Self.uniqueURL(for: dst)
                 } else if FileManager.default.fileExists(atPath: dst.path) {
                     switch resolutions[item.id] ?? .keepBoth {
-                    case .skip:
-                        continue
-                    case .replace:
-                        // To the Trash rather than removeItem: what's being replaced is the
-                        // user's existing data, and ⌘Z after a copy only deletes the copy
-                        // itself, so after a permanent delete the original could never be
-                        // recovered. On volumes without a Trash (network shares, some flash
-                        // drives) trashItem throws — then a plain delete, otherwise the
-                        // copy would fail with "file already exists".
-                        var trashed: NSURL?
-                        do {
-                            try FileManager.default.trashItem(at: dst, resultingItemURL: &trashed)
-                        } catch {
-                            try? FileManager.default.removeItem(at: dst)
-                        }
-                    case .keepBoth:
-                        finalDst = Self.uniqueURL(for: dst)
+                    case .skip: continue
+                    case .replace: replacesExisting = true
+                    case .keepBoth: finalDst = Self.uniqueURL(for: dst)
                     }
                 }
-                do {
+                let target = finalDst
+                // Checked before the work: afterwards a renamed item is no longer there.
+                let isRename = mode == .move && PlainCopy.sameVolume(item.url, destination)
+                let perform = {
                     if withinSource {
                         // A single copy: snapshot the source into a temporary folder OUTSIDE
                         // its subtree, then move the snapshot into place — no recursion (see
                         // copyIntoSelf).
-                        try Self.copyIntoSelf(source: item.url, to: finalDst)
+                        try Self.copyIntoSelf(source: item.url, to: target, reporter: reporter)
+                    } else if isRename {
+                        reporter.startFile(item.name)
+                        try FileManager.default.moveItem(at: item.url, to: target)
                     } else {
-                        switch mode {
-                        case .copy where foreignTarget:
-                            try PlainCopy.copy(item.url, to: finalDst)
-                        case .copy:
-                            try FileManager.default.copyItem(at: item.url, to: finalDst)
-                        case .move where foreignTarget && !PlainCopy.sameVolume(item.url, destination):
-                            // Across volumes a move is a copy plus a delete anyway; done in
-                            // two steps so the copy leaves no twins. The original is removed
-                            // only once the copy has fully succeeded.
-                            try PlainCopy.copy(item.url, to: finalDst)
-                            try FileManager.default.removeItem(at: item.url)
-                        case .move:
-                            try FileManager.default.moveItem(at: item.url, to: finalDst)
-                        }
+                        // Across volumes a move is a copy plus a delete (below).
+                        try Self.copy(item.url, to: target, foreignTarget: foreignTarget, reporter: reporter)
                     }
-                    performed.append((item.url, finalDst))
+                }
+                do {
+                    if replacesExisting {
+                        // To the Trash rather than removeItem: what's being replaced is the
+                        // user's existing data, and ⌘Z after a copy only deletes the copy
+                        // itself. It comes back if the copy fails or is cancelled.
+                        try TreeOperations.replacing(dst, perform)
+                    } else {
+                        try perform()
+                    }
+                } catch is CancellationError {
+                    break
                 } catch {
                     errors.append("\(item.name): \(error.localizedDescription)")
+                    continue
                 }
+                // Outside `replacing`: by now the copy is complete and stays, whatever
+                // happens to the original.
+                if mode == .move, !isRename {
+                    reporter.setPhase(.removingOriginals)
+                    defer { reporter.setPhase(.running) }
+                    do {
+                        try FileManager.default.removeItem(at: item.url)
+                    } catch {
+                        errors.append("\(item.name): copied, but the original couldn’t be removed. \(error.localizedDescription)")
+                        continue
+                    }
+                }
+                performed.append((item.url, finalDst))
             }
-            // Snapshot into a let before handing off to a concurrent closure. Swift
-            // 5.10 (which CI builds with, on the macos-14 runner) treats capturing a
-            // mutable var as an error: "reference to captured var in
-            // concurrently-executing code". Swift 6 accepts it thanks to region-based
-            // isolation — which is why local builds were green while CI failed. The
-            // copy is correct for both: the loop has finished by this point and the
-            // value no longer changes.
+            reporter.finish()
+            // Snapshot into a let before handing off to a concurrent closure: Swift 5.10
+            // rejected capturing a mutable var there. The loop is done, the value no longer
+            // changes (see CLAUDE.md).
             let collectedErrors = errors
             let collectedPairs = performed
             Task { @MainActor in
                 if !collectedErrors.isEmpty { Self.showErrors(collectedErrors) }
                 completion(collectedPairs)
             }
+        }
+    }
+
+    private static func copy(_ source: URL, to destination: URL, foreignTarget: Bool, reporter: OperationReporter) throws {
+        let copier = { try TreeOperations.copy($0, to: $1, reporter: reporter) }
+        if foreignTarget {
+            try PlainCopy.copy(source, to: destination, using: copier)
+        } else {
+            try copier(source, destination)
         }
     }
 
@@ -192,16 +238,29 @@ final class FileOperationService {
         return (performed, errors)
     }
 
-    func trash(items: [FileItem], completion: @escaping @MainActor ([(original: URL, trashed: URL)]) -> Void) {
+    /// Trashing renames the item into the Trash of its volume, so each one is a single step
+    /// however big it is.
+    func trash(
+        items: [FileItem],
+        control: OperationControl = OperationControl(),
+        onProgress: @escaping ProgressHandler = { _ in },
+        completion: @escaping @MainActor ([(original: URL, trashed: URL)]) -> Void
+    ) {
         DiskOperationQueue.shared.addOperation {
             var performed: [(original: URL, trashed: URL)] = []
-            for item in items {
+            let reporter = Self.makeReporter(control, onProgress)
+            let totals = Self.measure(items, reporter: reporter, needsWalk: { _ in false })
+            for (index, item) in items.enumerated() {
+                guard let totals, reporter.checkpoint() else { break }
+                reporter.startFile(item.name)
                 var resultingURL: NSURL?
                 if (try? FileManager.default.trashItem(at: item.url, resultingItemURL: &resultingURL)) != nil,
                    let trashed = resultingURL as URL? {
                     performed.append((item.url, trashed))
                 }
+                reporter.settle(files: totals[index].files, bytes: 0)
             }
+            reporter.finish()
             let collectedPairs = performed
             Task { @MainActor in completion(collectedPairs) }
         }
@@ -241,34 +300,29 @@ final class FileOperationService {
     func duplicate(
         items: [FileItem],
         control: OperationControl = OperationControl(),
-        onProgress: @escaping @MainActor (Int) -> Void = { _ in },
+        onProgress: @escaping ProgressHandler = { _ in },
         completion: @escaping @MainActor ([(src: URL, dst: URL)]) -> Void
     ) {
         DiskOperationQueue.shared.addOperation {
             var errors: [String] = []
             var performed: [(src: URL, dst: URL)] = []
+            let reporter = Self.makeReporter(control, onProgress)
+            let totals = Self.measure(items, reporter: reporter, needsWalk: { _ in true })
             for (index, item) in items.enumerated() {
-                control.waitWhilePaused()
-                if control.isCancelled { break }
-                defer {
-                    let done = index + 1
-                    Task { @MainActor in onProgress(done) }
-                }
+                guard let totals, reporter.checkpoint() else { break }
+                defer { reporter.settle(files: totals[index].files, bytes: totals[index].bytes) }
                 let dst = Self.uniqueURL(for: item.url)
+                let foreignTarget = !PlainCopy.volumeStoresExtendedAttributes(dst.deletingLastPathComponent())
                 do {
-                    try FileManager.default.copyItem(at: item.url, to: dst)
+                    try Self.copy(item.url, to: dst, foreignTarget: foreignTarget, reporter: reporter)
                     performed.append((item.url, dst))
+                } catch is CancellationError {
+                    break
                 } catch {
                     errors.append("\(item.name): \(error.localizedDescription)")
                 }
             }
-            // Snapshot into a let before handing off to a concurrent closure. Swift
-            // 5.10 (which CI builds with, on the macos-14 runner) treats capturing a
-            // mutable var as an error: "reference to captured var in
-            // concurrently-executing code". Swift 6 accepts it thanks to region-based
-            // isolation — which is why local builds were green while CI failed. The
-            // copy is correct for both: the loop has finished by this point and the
-            // value no longer changes.
+            reporter.finish()
             let collectedErrors = errors
             let collectedPairs = performed
             Task { @MainActor in
@@ -279,58 +333,45 @@ final class FileOperationService {
     }
 
     /// Delete bypassing the Trash.
-    func deletePermanently(items: [FileItem], completion: @escaping @MainActor () -> Void) {
+    func deletePermanently(
+        items: [FileItem],
+        control: OperationControl = OperationControl(),
+        onProgress: @escaping ProgressHandler = { _ in },
+        completion: @escaping @MainActor () -> Void
+    ) {
         DiskOperationQueue.shared.addOperation {
             var errors: [String] = []
-            for item in items {
+            let reporter = Self.makeReporter(control, onProgress)
+            // Deleting takes time per file, not per byte, so sizes are left out.
+            let totals = Self.measure(items, reporter: reporter, countsBytes: false, needsWalk: { _ in true })
+            for (index, item) in items.enumerated() {
+                guard let totals, reporter.checkpoint() else { break }
+                defer { reporter.settle(files: totals[index].files, bytes: 0) }
                 do {
-                    try FileManager.default.removeItem(at: item.url)
-                } catch {
-                    // Common causes of "…you don't have permission…": a locked
-                    // (immutable/uchg — Finder's "Locked") item or a subfolder without
-                    // write permission. The user has already confirmed the permanent
-                    // delete — like Finder, clear the locks/add write across the whole
-                    // subtree and try again; an error is reported only if that fails
-                    // too.
-                    Self.makeDeletable(item.url)
                     do {
+                        try TreeOperations.remove(item.url, reporter: reporter)
+                    } catch let error where !(error is CancellationError) {
+                        // Common causes of "…you don't have permission…": a locked
+                        // (immutable/uchg — Finder's "Locked") item or a subfolder without
+                        // write permission. The user has already confirmed the permanent
+                        // delete — like Finder, clear the locks/add write across the whole
+                        // subtree and try again; an error is reported only if that fails
+                        // too.
+                        TreeOperations.makeDeletable(item.url)
                         try FileManager.default.removeItem(at: item.url)
-                    } catch {
-                        errors.append("\(item.name): \(error.localizedDescription)")
                     }
+                } catch is CancellationError {
+                    break
+                } catch {
+                    errors.append("\(item.name): \(error.localizedDescription)")
                 }
             }
+            reporter.finish()
             let collectedErrors = errors
             Task { @MainActor in
                 if !collectedErrors.isEmpty { Self.showErrors(collectedErrors) }
                 completion()
             }
-        }
-    }
-
-    /// Removes obstacles to deletion across the whole subtree: user-immutable/append-only
-    /// flags and missing owner write permission (directories also need +x, otherwise they
-    /// can't be entered to delete their contents). Symlinks are skipped — the link itself
-    /// is deleted and its target must not be touched (important for Workspaces). Called
-    /// only after removeItem has failed once, so ordinary deletes aren't affected.
-    private static func makeDeletable(_ url: URL) {
-        let fm = FileManager.default
-        func unlock(_ fileURL: URL, isDir: Bool) {
-            try? fm.setAttributes([
-                .immutable: false,
-                .appendOnly: false,
-                .posixPermissions: NSNumber(value: isDir ? 0o700 : 0o600),
-            ], ofItemAtPath: fileURL.path)
-        }
-        let rootValues = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        guard rootValues?.isSymbolicLink != true else { return }
-        unlock(url, isDir: rootValues?.isDirectory ?? false)
-        guard rootValues?.isDirectory == true,
-              let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return }
-        for case let child as URL in enumerator {
-            let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            if values?.isSymbolicLink == true { continue }
-            unlock(child, isDir: values?.isDirectory ?? false)
         }
     }
 
@@ -355,13 +396,13 @@ final class FileOperationService {
     /// source), and then the snapshot is moved into place. A move within a volume is a
     /// rename, so there's exactly one copy and it doesn't contain itself. The temporary
     /// folder is always cleaned up.
-    static func copyIntoSelf(source: URL, to finalDst: URL) throws {
+    static func copyIntoSelf(source: URL, to finalDst: URL, reporter: OperationReporter) throws {
         let fm = FileManager.default
         let staging = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask,
                                  appropriateFor: finalDst.deletingLastPathComponent(), create: true)
         defer { try? fm.removeItem(at: staging) }
         let snapshot = staging.appendingPathComponent(source.lastPathComponent)
-        try fm.copyItem(at: source, to: snapshot)   // snapshot outside the source — no recursion
+        try TreeOperations.copy(source, to: snapshot, skipsSetAside: true, reporter: reporter)   // snapshot outside the source — no recursion
         try fm.moveItem(at: snapshot, to: finalDst)  // move into place (same volume → rename)
     }
 
