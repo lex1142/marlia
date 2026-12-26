@@ -43,8 +43,8 @@ struct WindowState: Codable {
     }
 }
 
-/// Persists the list of open windows between launches (⌘Q saves, the next
-/// launch restores — one window/tab per saved state).
+/// Persists the list of open windows between launches (quitting or closing the last
+/// window saves, the next launch restores — one window/tab per saved state).
 enum WindowStateStore {
     private static let defaultsKey = "Marlia.LastSession"
 
@@ -63,8 +63,7 @@ enum WindowStateStore {
     }
 }
 
-/// Weak references to every live AppState (one per window) — needed on quit to
-/// collect the state of each open window for saving.
+/// Weak references to every live AppState (one per window), for finding the focused one.
 enum AppStateRegistry {
     private final class WeakBox {
         weak var value: AppState?

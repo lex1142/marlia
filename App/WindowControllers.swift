@@ -57,12 +57,8 @@ final class MarliaWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    /// The last window takes the app with it. With operations running, ask before it's gone:
-    /// afterwards there would be nothing left to show their progress in.
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        guard OperationCenter.shared.isBusy, AppWindowManager.shared.isLastMain(self) else { return true }
-        NSApp.terminate(nil)
-        return false
+        AppWindowManager.shared.shouldClose(self)
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -295,12 +291,7 @@ final class AppWindowManager {
         if let current, let win = first.window, win.frame.origin == current.frame.origin {
             win.setFrameTopLeftPoint(NSPoint(x: current.frame.minX + 24, y: current.frame.maxY - 24))
         }
-        for state in set.tabs.dropFirst() {
-            var state = state
-            state.frame = ""
-            let c = newWindow(restoring: state)
-            if let win = c.window { first.window?.addTabbedWindow(win, ordered: .above) }
-        }
+        addTabs(set.tabs.dropFirst(), after: first)
         first.window?.makeKeyAndOrderFront(nil)
         DispatchQueue.main.async { first.appState.focusActivePane() }
     }
@@ -359,12 +350,77 @@ final class AppWindowManager {
         DispatchQueue.main.async { controller.appState.focusActivePane() }
     }
 
-    func isLastMain(_ controller: MarliaWindowController) -> Bool {
-        mainControllers.count == 1 && mainControllers[0] === controller
+    /// Adds tabs in order. Each goes after the previous one: `addTabbedWindow(.above)` inserts
+    /// right next to its receiver, so adding them all to the first reversed the rest.
+    private func addTabs(_ states: ArraySlice<WindowState>, after first: MarliaWindowController) {
+        var last = first.window
+        for state in states {
+            var state = state
+            state.frame = ""   // a tab takes its group's frame
+            guard let window = newWindow(restoring: state).window else { continue }
+            last?.addTabbedWindow(window, ordered: .above)
+            last = window
+        }
+    }
+
+    // MARK: Closing and the saved session
+
+    /// The session as it was before the windows now being closed. The red button closes every
+    /// tab one by one within a single run-loop turn, so when the last one goes the others are
+    /// already gone; tabs closed one at a time with ⌘W are turns of their own.
+    private var sessionBeforeClosing: [WindowState]?
+    private var windowsToClose: [MarliaWindowController] = []
+
+    /// With operations running, closing the last window — which takes the app with it — asks
+    /// first. Which windows are being closed is known only once AppKit has asked about each of
+    /// them, so they all say no for now and it's settled on the next turn. Otherwise the other
+    /// tabs would be gone by the time the user picks Cancel.
+    func shouldClose(_ controller: MarliaWindowController) -> Bool {
+        noteClosing()
+        guard OperationCenter.shared.isBusy else { return true }
+        windowsToClose.append(controller)
+        if windowsToClose.count == 1 {
+            RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated { self.settleClosing() } }
+        }
+        return false
+    }
+
+    @MainActor
+    private func settleClosing() {
+        let closing = windowsToClose
+        windowsToClose = []
+        if mainControllers.allSatisfy({ main in closing.contains { $0 === main } }) {
+            NSApp.terminate(nil)
+        } else {
+            closing.forEach { $0.window?.close() }
+        }
+    }
+
+    private func noteClosing() {
+        guard sessionBeforeClosing == nil else { return }
+        sessionBeforeClosing = session()
+        RunLoop.main.perform(inModes: [.common]) { self.sessionBeforeClosing = nil }
+    }
+
+    /// Every main window's tabs, in the order they're shown (they can be dragged around).
+    private func session() -> [WindowState] {
+        var windows: [NSWindow] = []
+        for window in mainControllers.compactMap(\.window) where !windows.contains(window) {
+            windows += window.tabGroup?.windows ?? [window]
+        }
+        return windows.compactMap { ($0.windowController as? MarliaWindowController)?.appState.snapshotWindowState() }
+    }
+
+    /// On quit. With no window left the session was saved when the last one closed
+    /// (removeMain); saving now would replace it with an empty one.
+    func saveSession() {
+        if !mainControllers.isEmpty { WindowStateStore.save(session()) }
     }
 
     func removeMain(_ controller: MarliaWindowController) {
+        noteClosing()
         mainControllers.removeAll { $0 === controller }
+        if mainControllers.isEmpty, let sessionBeforeClosing { WindowStateStore.save(sessionBeforeClosing) }
     }
 
     /// Startup: one window per saved state, all as tabs of one group; with an empty
@@ -379,10 +435,7 @@ final class AppWindowManager {
         }
         let first = newWindow(restoring: firstState)
         first.window?.makeKeyAndOrderFront(nil)
-        for state in saved.dropFirst() {
-            let c = newWindow(restoring: state)
-            if let win = c.window { first.window?.addTabbedWindow(win, ordered: .above) }
-        }
+        addTabs(saved.dropFirst(), after: first)
         first.window?.makeKeyAndOrderFront(nil)
         DispatchQueue.main.async { first.appState.focusActivePane() }
     }

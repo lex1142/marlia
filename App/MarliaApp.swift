@@ -78,8 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
 
     func applicationWillTerminate(_ notification: Notification) {
-        let states = AppStateRegistry.liveStates.map { $0.snapshotWindowState() }
-        WindowStateStore.save(states)
+        AppWindowManager.shared.saveSession()
     }
 }
 

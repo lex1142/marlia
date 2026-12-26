@@ -394,6 +394,12 @@ last window during an operation offers Finish, Then Quit / Stop and Quit / Cance
 `applicationShouldTerminateAfterLastWindowClosed` returns false while something runs: AppKit counts alerts
 as windows too, so without another visible window dismissing the quit question triggered a second quit
 and dropped the "Finish" answer.
+**The red button closes every tab of a window within one run-loop turn**, one by one, last tab first, and
+asks each `windowShouldClose` even after a refusal (measured with a synthesized click; `performClick`
+closes only one tab). So `AppWindowManager` snapshots the session before the first of them closes and saves
+it when the last main window goes; with operations running all of them refuse first and one question is
+asked. The session keeps the visual tab order (`tabGroup.windows`), and tabs are restored each after the
+previous one, because `addTabbedWindow(.above)` inserts right next to its receiver.
 **Don't start a modal loop from a main-queue block** (`Task { @MainActor }`, `DispatchQueue.main.async`):
 the main queue can't run anything else until the alert closes, so other operations' progress and
 completions stall. `OperationCenter.report(alert)` shows alerts from completions through `RunLoop.main.perform`, and
